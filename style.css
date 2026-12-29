@@ -1266,6 +1266,7 @@ html:not(.light-theme) .btn-connect:disabled {
 /* Auto-remove in header */
 .ttl-header-label {
     display: flex;
+    flex-wrap: wrap;    /* on a phone, the note after "Packet position from" goes below it */
     align-items: center;
     gap: 4px;
     font-size: 12px;
@@ -1695,6 +1696,10 @@ header .help-icon.active {
     cursor: help;
 }
 html.light-theme .loc-source-warn { color: #a97b13; }
+.ttl-header-label .loc-source-warn { white-space: normal; }
+/* …or just what the radio says about its GPS, when nothing is wrong */
+.loc-source-warn.loc-source-info,
+html.light-theme .loc-source-warn.loc-source-info { color: var(--text-muted); }
 
 /* Connected device's radio preset (header, next to the device name) */
 .radio-preset {

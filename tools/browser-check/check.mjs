@@ -125,7 +125,8 @@ let failures = 0;
 // Poll until `fn` returns true (async UI flows — narrow-index builds, page
 // reloads — finish at unpredictable times under a loaded headless CPU; fixed
 // sleeps made these checks flaky).
-async function waitUntil(fn, { timeout = 8000, step = 150 } = {}) {
+// (Generous: without a GPU, drawing the 3D map alone can block the page for 10 s.)
+async function waitUntil(fn, { timeout = 25000, step = 150 } = {}) {
     const t0 = Date.now();
     for (;;) {
         if (await fn()) return true;
@@ -331,9 +332,32 @@ async function main() {
         app._updateLocSourceWarning();
         return hidden;
     });
+    // The longest note must fit a phone: it goes below the setting rather than
+    // making the whole page wider than the screen.
+    const size = page.viewportSize();
+    await page.setViewportSize({ width: 360, height: 800 });
+    const noteFits = await page.evaluate(() => {
+        const app = window.__mcApp, el = document.getElementById('locSourceWarn');
+        const width = () => document.documentElement.scrollWidth;
+        app._collecting = true;
+        app.signalMap?.setDeviceLocation(50.08, 14.43);
+        el.classList.add('hidden');
+        const without = width();
+        app._fwVer = 10;                                // firmware that can't tell the age of its GPS fix
+        app._updateLocSourceWarning();
+        const res = { shown: !el.classList.contains('hidden'), text: el.textContent, without, with: width() };
+        app._fwVer = null;                              // restore
+        app.signalMap?.setDeviceLocation(null, null);
+        app._collecting = false;
+        app._updateLocSourceWarning();
+        return res;
+    });
+    await page.setViewportSize(size);
     await setSource('phone');
     check('no-position warning: shows while collecting without a device position, clears on a fix',
         warnShown && warnCleared);
+    check('the longest note next to the position source fits a phone screen',
+        noteFits.shown && noteFits.with <= Math.max(360, noteFits.without), JSON.stringify(noteFits));
 
     // "Center on me" is always visible; its "⚠ no position" note reflects the
     // selected source: shown with no fix (headless has none), hidden once the

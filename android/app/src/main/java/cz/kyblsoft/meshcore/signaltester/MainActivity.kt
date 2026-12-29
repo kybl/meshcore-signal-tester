@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothManager
 import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanRecord
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
@@ -14,6 +15,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelUuid
 import android.os.PowerManager
 import android.provider.DocumentsContract
 import android.provider.Settings
@@ -767,13 +769,13 @@ class MainActivity : AppCompatActivity() {
     // ---- device picker (called from BleBridge) --------------------------
 
     fun requestDevice(reqId: String, filtersJson: String) {
-        val prefixes = parsePrefixes(filtersJson)
+        val filter = parseFilters(filtersJson)
         main.post {
             ensureConnectPermissions(
                 onDenied = {
                     jsApi.resolve(reqId, false, errJson(BridgeError.SECURITY, "Bluetooth permission not granted"))
                 }
-            ) { startScanDialog(reqId, prefixes) }
+            ) { startScanDialog(reqId, filter) }
         }
     }
 
@@ -810,7 +812,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun startScanDialog(reqId: String, prefixes: List<String>) {
+    private fun startScanDialog(reqId: String, filter: DeviceFilter) {
         if (Build.VERSION.SDK_INT >= 31 &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN)
             != PackageManager.PERMISSION_GRANTED
@@ -842,7 +844,7 @@ class MainActivity : AppCompatActivity() {
                 val name = result.scanRecord?.deviceName
                     ?: try { result.device.name } catch (e: Exception) { null }
                     ?: return
-                if (prefixes.isNotEmpty() && prefixes.none { name.startsWith(it, ignoreCase = true) }) return
+                if (!filter.accepts(name, result.scanRecord)) return
                 val addr = result.device.address
                 if (foundAddrs.contains(addr)) return
                 foundAddrs.add(addr)
@@ -989,16 +991,29 @@ class MainActivity : AppCompatActivity() {
 
     // ---- helpers --------------------------------------------------------
 
-    private fun parsePrefixes(filtersJson: String): List<String> {
-        val out = ArrayList<String>()
+    // The page's requestDevice() filters: a device is listed when its name
+    // starts with one of `prefixes` or it advertises one of `services` (a radio
+    // with a Bluetooth name of its own); with no filters at all, always.
+    private class DeviceFilter(val prefixes: List<String>, val services: List<ParcelUuid>) {
+        fun accepts(name: String, record: ScanRecord?): Boolean =
+            (prefixes.isEmpty() && services.isEmpty()) ||
+                prefixes.any { name.startsWith(it, ignoreCase = true) } ||
+                record?.serviceUuids.orEmpty().any { it in services }
+    }
+
+    private fun parseFilters(filtersJson: String): DeviceFilter {
+        val prefixes = ArrayList<String>()
+        val services = ArrayList<ParcelUuid>()
         try {
-            val filters = JSONObject(filtersJson).optJSONArray("filters") ?: return out
+            val filters = JSONObject(filtersJson).optJSONArray("filters") ?: JSONArray()
             for (i in 0 until filters.length()) {
                 val f = filters.getJSONObject(i)
-                f.optString("namePrefix").takeIf { it.isNotEmpty() }?.let { out.add(it) }
-                f.optString("name").takeIf { it.isNotEmpty() }?.let { out.add(it) }
+                f.optString("namePrefix").takeIf { it.isNotEmpty() }?.let { prefixes.add(it) }
+                f.optString("name").takeIf { it.isNotEmpty() }?.let { prefixes.add(it) }
+                val uuids = f.optJSONArray("services") ?: continue
+                for (j in 0 until uuids.length()) services.add(ParcelUuid.fromString(uuids.getString(j)))
             }
         } catch (_: Exception) {}
-        return out
+        return DeviceFilter(prefixes, services)
     }
 }

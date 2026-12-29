@@ -275,6 +275,11 @@ class BleManager(private val context: Context, private val js: JsApi) {
         }
     }
 
+    // Subscribing tells the radio (CCCD write); unsubscribing deliberately does
+    // not, it only stops the delivery here. An nRF52 radio stores a change of
+    // the subscription in its settings file system, and if it happens to be
+    // saving contacts at that moment, firmware up to v1.19.0 can lose its
+    // settings. See also _connectToDeviceInner in app.js.
     fun setNotifications(reqId: String, serviceUuid: String, charUuid: String, enable: Boolean) {
         enqueue(reqId) {
             val g = gatt ?: return@enqueue failPending(BridgeError.NETWORK, "not connected")
@@ -282,12 +287,11 @@ class BleManager(private val context: Context, private val js: JsApi) {
                 ?: return@enqueue failPending(BridgeError.NOT_FOUND, "characteristic not found")
             g.setCharacteristicNotification(ch, enable)
             val cccd = ch.getDescriptor(CCCD_UUID)
-            if (cccd == null) {
+            if (cccd == null || !enable) {
                 completePending(null)
                 return@enqueue
             }
-            val value = if (enable) BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                        else BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
+            val value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
             val ok: Boolean = if (Build.VERSION.SDK_INT >= 33) {
                 g.writeDescriptor(cccd, value) == BluetoothStatusCodes.SUCCESS
             } else {

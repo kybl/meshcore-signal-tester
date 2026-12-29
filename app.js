@@ -10,6 +10,7 @@ import { ContactsDirectory } from './contacts-directory.js?v=2';
 import { SelectionModel } from './selection-model.js?v=1';
 import { ColumnModel } from './column-model.js?v=3';
 import { ConnectionState, ReconnectController } from './connection-state.js?v=6';
+import { DevicePosition, GPS_COMMAND, gpsReplyText, gpsNote, isGpsStale } from './device-position.js?v=1';
 import { matchRadioPreset, formatRadioConfig, parseApiPresets, setActivePresets, PRESETS_CONFIG_URL } from './radio-presets.js?v=3';
 import { buildCsv, parseCsv } from './csv.js?v=8';
 import { Store } from './storage.js?v=1';
@@ -44,6 +45,36 @@ const APP_VERSION = '1.3.5-dev';
 const CONTACTS_STALL_MS = 4000;
 const CONTACTS_MAX_RETRIES = 8;
 
+// Nordic UART Service (NUS) — a de-facto industry standard from Nordic
+// Semiconductor for tunnelling a serial-port-style byte stream over BLE.
+// Bluetooth SIG defines no official "serial port" service, so MeshCore (and
+// Meshtastic, and most BLE IoT/mesh gear) use these fixed UUIDs. RX/TX are
+// named from the device's perspective:
+//   NUS_RX  — we WRITE to it; bytes flow into the device
+//   NUS_TX  — we get NOTIFICATIONS from it; bytes flow out of the device
+const NUS_SERVICE = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+const NUS_RX      = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
+const NUS_TX      = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
+
+// Which Bluetooth devices the picker offers. The name alone isn't enough:
+// firmware v1.19.0 added "set ble.name", after which a radio no longer calls
+// itself "MeshCore-…". Every MeshCore radio advertises the service, though.
+const BLE_FILTERS = [
+    { namePrefix: 'Meshtastic' },
+    { namePrefix: 'MeshCore' },
+    { services: [NUS_SERVICE] },
+];
+const BLE_OPTIONAL_SERVICES = [NUS_SERVICE, '0000180f-0000-1000-8000-00805f9b34fb'];
+
+// How long a newly connected radio may stay silent before we take the
+// notification subscription for dead and renew it. Normally it answers within
+// a fraction of a second, but it can be busy writing to its flash for 2–3 s —
+// the worst moment to unsubscribe (see _connectToDeviceInner).
+const BLE_SILENCE_MS = 5000;
+
+// Frames from a companion that carry a received packet (see handlePayload):
+// 0x84 raw LoRa data, 0x88 RX log, 0x89 trace data, 0x8e control data.
+const PACKET_PUSHES = new Set([0x84, 0x88, 0x89, 0x8e]);
 
 // Inner padding (px) of the SVG signal charts: left (y-axis labels), right,
 // top, bottom (x-axis labels). Shared by render, click hit-testing and tooltip.
@@ -53,6 +84,10 @@ class MeshCoreApp {
     constructor() {
         this.device = null;
         this.bleRxCharacteristic = null;
+        this._bleAttempt = null;           // token of the newest BLE connection attempt — see connectToDevice
+        this._bleSubscribers = new Map();  // device id → Set of the characteristic objects that may have its subscription — see _bleListen
+        this._bleUnlisten = null;
+        this._bleFrameSeen = null;         // called with true on the next frame, false when the connection ends
         // The connection LIFECYCLE — transport kind ('ble'/'serial'), companion/
         // repeater mode, established/intentional/surprise bookkeeping — lives in
         // ConnectionState, and the auto-reconnect try/backoff/give-up cycle in
@@ -108,6 +143,24 @@ class MeshCoreApp {
         // measuring machine has no GPS. See _myLocation / _setupMapSettings.
         this._locSource = Store.get('locSource', 'phone');
         this._deviceRefreshTimer = null;   // periodic SELF_INFO re-request while the device marker is shown or device-sourced geotagging is on
+        // Keeps the position a companion reports current, and knows how old
+        // its GPS fix is — see device-position.js.
+        this.devicePos = new DevicePosition({
+            now:          () => Date.now(),
+            // Never while contacts are being fetched: re-issuing APP_START
+            // mid-stream disrupts the companion's contact dump and stalls it.
+            // Nor while still connecting: that sends commands of its own, and
+            // Chrome (Windows, Android) refuses a write while another is under
+            // way — it would be the contact request that fails.
+            canAsk:       () => this.conn.mode === 'companion' && this.conn.established && this._canSend()
+                                && !this._contactsFetchActive && !this._toolBusy,
+            wantsGps:     () => this._locSource === 'device' && this._companionCli(),
+            sendPosition: () => { this.sendAppStart().catch(() => {}); },
+            sendGps:      () => { this._sendFrame(this._cliFrame(GPS_COMMAND)).catch(() => {}); },
+            deliver:      (frame, at) => this._handlePacketFrame(frame, at),
+        });
+        this._devQueries = 0;              // CMD_DEVICE_QUERY sent on this connection, and when — see _onCompanionReady
+        this._devQueryAt = 0;
         this._pendingPosFields = [];       // repeater get lat/lon replies awaited, in order
         this._posQueryTimer = null;
         this._radioConfig = null;          // connected device's radio settings (freqKhz/bwKhz/sf/cr) — see _setRadioConfig
@@ -408,6 +461,7 @@ class MeshCoreApp {
 
         document.getElementById('pauseBtn')?.addEventListener('click', () => {
             if (!this.device) return;
+            this.devicePos.release();   // packets from before the click
             this._collecting = !this._collecting;
             this._updatePauseBtn();
         });
@@ -551,6 +605,7 @@ class MeshCoreApp {
         // control and tell the native side.
         const locSourceSel = document.getElementById('locSourceSelect');
         locSourceSel?.addEventListener('change', () => {
+            this.devicePos.release();   // packets from before the switch
             this._locSource = locSourceSel.value;
             Store.set('locSource', this._locSource);
             window.AndroidScreen?.setWantsPhoneLocation?.(this._locSource === 'phone');
@@ -558,6 +613,7 @@ class MeshCoreApp {
             if (this._locSource === 'phone') this.signalMap?.startWatching?.();
             this.signalMap?.setPositionSource?.(this._locSource);   // "Center on me" tracks the same source
             this._updateLocSourceWarning();
+            this._updateFwNote();
         });
         if (locSourceSel) locSourceSel.value = this._locSource;
         window.AndroidScreen?.setWantsPhoneLocation?.(this._locSource === 'phone');
@@ -1232,7 +1288,17 @@ class MeshCoreApp {
             'loc-warn-device':
                 'Packets are being captured WITHOUT a position: the connected MeshCore device reports none — it has no GPS fix and no configured position. Packets are stored and measured normally, but they will not appear on the 3D map.',
             'loc-source':
-                'Where newly received packets get their map position from — already captured data keeps the positions it was stored with. "This phone / browser" (the default) stamps each packet with this device\'s own GPS fix and needs the location permission. "MeshCore device" instead uses the position the connected radio reports (re-read about once a second), so no phone location permission is needed — handy when the radio moves separately from you (mounted on a car while you measure from a laptop without GPS, or on a dog\'s collar roaming the garden). The radio must have a GPS fix, or at least a configured position, for packets to appear on the map. Works with a connected companion; a repeater only ever reports its fixed configured position.',
+                'Where newly received packets get their map position from — already captured data keeps the positions it was stored with. "This phone / browser" (the default) stamps each packet with this device\'s own GPS fix and needs the location permission. "MeshCore device" instead uses the position the connected radio reports (re-read about once a second), so no phone location permission is needed — handy when the radio moves separately from you (mounted on a car while you measure from a laptop without GPS, or on a dog\'s collar roaming the garden). For packets to appear on the map, the radio needs a GPS fix or, with its GPS off, a configured position. With firmware v1.19.0 or newer, the app also checks how old the radio\'s GPS fix is and shows the result next to this setting; a position more than 30 s old isn\'t used. Works with a connected companion; a repeater only ever reports its fixed configured position.',
+            'loc-warn-gps':
+                'Packets are being captured WITHOUT a position: the GPS in the connected radio is on, but it has no current fix — none since it was switched on, or the last one is more than 30 s old. The radio keeps reporting its last known position, which may be far from where it is now, so the app doesn\'t use it. Packets are stored and measured normally, but they will not appear on the 3D map. Give the radio a clear view of the sky and wait for a fix. If the radio stays in one place, or has no GPS after all, turn its GPS off ("gps off" in the companion console) — packets then get the fixed position it reports. If its GPS wakes up only now and then ("gps period"), "gps period 0" keeps it on all the time.',
+            'loc-gps-ok':
+                'The GPS in the connected radio has a current fix from this many satellites, so newly received packets get its position. Should the last fix get more than 30 s old, packets are stored without a position and a warning appears here instead.',
+            'loc-gps-fixed':
+                'The GPS in the connected radio is switched off, or the radio has none — most boards answer the same in both cases. Packets get the position the radio reports: the one set in it, or the last one its GPS found. That is fine for a radio that stays in one place. If it moves, turn its GPS on ("gps on" in the companion console, or the GPS switch on the radio if it has one). If it moves and has no GPS, choose the position of this phone / browser instead.',
+            'loc-gps-none':
+                'The connected radio reports no GPS: it has none, or its firmware can\'t tell on this board. Packets get the position the radio reports, and the app can\'t check whether it is current.',
+            'loc-gps-unknown':
+                'The firmware in the connected radio is older than v1.19.0 and can\'t tell how old its GPS position is, so packets get whatever position it reports. A radio that loses its GPS signal keeps reporting the last position, and packets then end up in the wrong place on the 3D map. Update the radio\'s firmware to have the app check this.',
             'discover':
                 'Sends an active DISCOVER_REQ broadcast — this is not passive listening, it injects traffic into the mesh. Nearby nodes with firmware ≥ v1.10 reply with their public key, name, GPS position, and the SNR they measured for your signal (uplink). Nodes don\'t answer when their owner has hidden them (adverts turned off, firmware v1.18.0+) or, on older firmware, when a repeater has "repeat off" — so a missing reply doesn\'t always mean the node is out of range. With a repeater connected over USB, the button instead asks the repeater to discover its own neighbours ("discover.neighbors") and then reads its neighbour table. Please don\'t press it more than once a minute.',
             'auto-reconnect':
@@ -1397,14 +1463,8 @@ class MeshCoreApp {
             this._beginConnectAttempt('ble');
             this.updateStatus('Scanning…', 'connecting');
             const device = await navigator.bluetooth.requestDevice({
-                filters: [
-                    { namePrefix: 'Meshtastic' },
-                    { namePrefix: 'MeshCore' }
-                ],
-                optionalServices: [
-                    '6e400001-b5a3-f393-e0a9-e50e24dcca9e',
-                    '0000180f-0000-1000-8000-00805f9b34fb',
-                ]
+                filters: BLE_FILTERS,
+                optionalServices: BLE_OPTIONAL_SERVICES,
             });
             await this.connectToDevice(device);
         } catch (error) {
@@ -1449,15 +1509,10 @@ class MeshCoreApp {
         try {
             this._beginConnectAttempt('ble');
             this.updateStatus('Scanning…', 'connecting');
-            const filters = (name && name !== 'Unknown')
-                ? [{ name }]
-                : [{ namePrefix: 'Meshtastic' }, { namePrefix: 'MeshCore' }];
+            const filters = (name && name !== 'Unknown') ? [{ name }] : BLE_FILTERS;
             const device = await navigator.bluetooth.requestDevice({
                 filters,
-                optionalServices: [
-                    '6e400001-b5a3-f393-e0a9-e50e24dcca9e',
-                    '0000180f-0000-1000-8000-00805f9b34fb',
-                ],
+                optionalServices: BLE_OPTIONAL_SERVICES,
             });
             await this.connectToDevice(device);
         } catch (error) {
@@ -1571,31 +1626,25 @@ class MeshCoreApp {
     // link was dropped. That error belongs to a dead attempt: surfacing it
     // would alert and tear down the live connection.
     async connectToDevice(device) {
-        try { return await this._connectToDeviceInner(device); }
-        catch (e) { if (this.device !== device) return; throw e; }
+        // This attempt is over once the app's device is no longer THIS one —
+        // cancelled (null) or replaced by another connection (e.g. a USB/WiFi
+        // connect after a cancel) — or when a newer attempt on the same device
+        // has begun: after Cancel a slow connect may still complete, and with
+        // both carrying on, everything would be sent and received twice.
+        const attempt = this._bleAttempt = {};
+        const gone = () => this.device !== device || this._bleAttempt !== attempt;
+        try { return await this._connectToDeviceInner(device, gone); }
+        catch (e) { if (gone()) return; throw e; }
     }
 
-    async _connectToDeviceInner(device) {
+    async _connectToDeviceInner(device, gone) {
         this._setActiveTransportBtn('ble', 'Cancel', () => this.disconnect());
         this.updateStatus('Connecting…', 'connecting');
         this.conn.beginAttempt('ble');   // BLE is always the companion protocol
         this.device = device;
-        // This attempt is over once the app's device is no longer THIS one —
-        // cancelled (null) or replaced by another connection (e.g. a USB/WiFi
-        // connect after a cancel). Checking only for null let a cancelled BLE
-        // attempt that completed late carry on over the newer connection.
-        const gone = () => this.device !== device;
-
-        // Nordic UART Service (NUS) — a de-facto industry standard from Nordic
-        // Semiconductor for tunnelling a serial-port-style byte stream over BLE.
-        // Bluetooth SIG defines no official "serial port" service, so MeshCore
-        // (and Meshtastic, and most BLE IoT/mesh gear) use these fixed UUIDs.
-        // RX/TX are named from the device's perspective:
-        //   NUS_RX  — we WRITE to it; bytes flow into the device
-        //   NUS_TX  — we get NOTIFICATIONS from it; bytes flow out of the device
-        const NUS_SERVICE = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
-        const NUS_RX     = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
-        const NUS_TX     = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
+        // An attempt that is over closes its link — unless that is in use by a
+        // newer attempt on the same device.
+        const abandon = () => { if (this.device !== device) { try { device.gatt.disconnect(); } catch (_) {} } };
 
         let server, service;
         for (let attempt = 1; attempt <= 3; attempt++) {
@@ -1603,11 +1652,11 @@ class MeshCoreApp {
             server = null;      // per attempt — the "no NUS service" message relies on it
             try {
                 server = await device.gatt.connect();
-                if (gone()) { try { device.gatt.disconnect(); } catch (e) {} return; }
+                if (gone()) { abandon(); return; }
                 service = await server.getPrimaryService(NUS_SERVICE);
                 break;
             } catch (e) {
-                if (gone()) { try { device.gatt.disconnect(); } catch (_) {} return; }
+                if (gone()) { abandon(); return; }
                 // BT off (native InvalidStateError) won't recover by retrying —
                 // it already prompted; surface it to the caller immediately.
                 if (e.name === 'InvalidStateError') throw e;
@@ -1632,20 +1681,52 @@ class MeshCoreApp {
         device.addEventListener('gattserverdisconnected', this._onGattDisconnected);
 
         if (gone()) return;
-        this.bleRxCharacteristic = await service.getCharacteristic(NUS_RX);
+        const rxCharacteristic = await service.getCharacteristic(NUS_RX);
         if (gone()) return;
         const txCharacteristic = await service.getCharacteristic(NUS_TX);
         if (gone()) return;
-        this.txCharacteristic = txCharacteristic;
-        this._onDataReceived = e => this.handleData(e);
-        // Reset Chrome's notify pipe — may retain state from a previous session
-        try { await txCharacteristic.stopNotifications(); } catch (e) {}
+        this.bleRxCharacteristic = rxCharacteristic;
+        // Noted before subscribing: cancelled halfway, the subscription may still
+        // come about, with nobody listening.
+        let holders = this._bleSubscribers.get(device.id);
+        if (!holders) this._bleSubscribers.set(device.id, holders = new Set());
+        holders.add(txCharacteristic);
+        // Subscribe, and never unsubscribe — neither here "to start clean" nor
+        // when disconnecting. An nRF52 radio stores a change of the
+        // subscription in its settings file system; if it is saving contacts
+        // at that very moment, firmware up to v1.19.0 can lose its settings
+        // (name, key, radio parameters — seen on a T1000-E). A subscription
+        // that simply stays on changes nothing, so nothing gets written.
+        try { await txCharacteristic.startNotifications(); }
+        catch (e) {
+            // The first operation that needs a paired device is the one that
+            // starts pairing, and it may fail even though the pairing then
+            // succeeds — so it gets a second try. (It used to be the
+            // stopNotifications() here, whose errors we ignored.)
+            if (gone()) return;
+            await txCharacteristic.startNotifications();
+        }
         if (gone()) return;
-        await txCharacteristic.startNotifications();
-        if (gone()) return;
-        txCharacteristic.addEventListener('characteristicvaluechanged', this._onDataReceived);
+        this._bleListen(holders);
 
+        let heard = this._bleFrameWithin(BLE_SILENCE_MS);
         await this.sendAppStart();
+        if (gone()) return;
+        let answers = await heard;
+        // Silence: the browser may be holding on to a dead subscription from an
+        // earlier session (the reason we used to reset it on every connect).
+        if (!answers) {
+            if (gone()) return;
+            console.warn('The radio is silent — renewing the notification subscription');
+            try { await txCharacteristic.stopNotifications(); } catch (e) {}
+            if (gone()) return;
+            await txCharacteristic.startNotifications();
+            if (gone()) return;
+            heard = this._bleFrameWithin(BLE_SILENCE_MS);
+            await this.sendAppStart();
+            if (gone()) return;
+            answers = await heard;
+        }
         if (gone()) return;
         await new Promise(r => setTimeout(r, 300));
         if (gone()) return;
@@ -1662,12 +1743,27 @@ class MeshCoreApp {
 
         this._startBatteryPoll();
         this._stopPairingWatch(); this._hideDisconnectAlarm();
-        this._setConnectedDeviceName(this.saveDevice(device));
-        // Upgrade the (possibly stale) cached name to the live GAP name if the
-        // device was renamed since it was saved — fire-and-forget.
-        this._refreshBleName(device, server);
-
-        this.updateStatus('Connected (companion)', 'connected');
+        const say = t => { const p = this.emptyState?.querySelector('p'); if (p) p.textContent = t; };
+        const accept = () => {
+            this._setConnectedDeviceName(this.saveDevice(device));
+            // Upgrade the (possibly stale) cached name to the live GAP name if the
+            // device was renamed since it was saved — fire-and-forget.
+            this._refreshBleName(device, server);
+            this.updateStatus('Connected (companion)', 'connected');
+            say('Connected. Waiting for first RX log…');
+        };
+        if (answers) accept();
+        else {
+            // Perhaps not a MeshCore radio — the list offers any device with
+            // this Bluetooth service — or one still waiting for its PIN. So
+            // stay connected, but call it a companion, and remember it, only
+            // once it says something.
+            this._lastConnectedId = device.id;   // for auto-reconnect
+            this._setConnectedDeviceName(device.name || '');
+            this.updateStatus('Connected, no answer yet', 'connected');
+            say('Connected, but the device doesn\'t answer. If it is waiting for its PIN, enter it. Otherwise it may not be a MeshCore companion radio.');
+            this._bleFrameSeen = seen => { this._bleFrameSeen = null; if (seen) accept(); };
+        }
         this._setActiveTransportBtn('ble', 'Disconnect', () => this.disconnect());
         this._updateSoundHighlight();
         this._collecting = true;
@@ -1675,11 +1771,43 @@ class MeshCoreApp {
         // a surprise disconnect and should raise the alarm.
         this.conn.finalise();
         this._updatePauseBtn();
-        if (this.emptyState) {
-            const p = this.emptyState.querySelector('p');
-            if (p) p.textContent = 'Connected. Waiting for first RX log…';
-        }
         this._startConnectionMonitor();
+    }
+
+    // Receive the radio's frames, until _bleUnlisten() is called.
+    //
+    // Chrome hands them to the characteristic object that made the
+    // subscription. On Linux it keeps a paired radio's subscription when the
+    // connection ends, so after reconnecting the frames still go to an object
+    // from an earlier connection, and the new one never gets any. Hence we
+    // remember the objects that may have the subscription (`holders`; that
+    // also keeps them from being garbage-collected) and listen on all of them.
+    _bleListen(holders) {
+        const on = [...holders];
+        const onData = e => {
+            // Now we know which one has it.
+            if (holders.size > 1 || !holders.has(e.target)) { holders.clear(); holders.add(e.target); }
+            this.handleData(e);
+        };
+        for (const ch of on) ch.addEventListener('characteristicvaluechanged', onData);
+        this._bleUnlisten = () => {
+            this._bleUnlisten = null;
+            for (const ch of on) ch.removeEventListener('characteristicvaluechanged', onData);
+        };
+    }
+
+    // Resolves to true with the next frame from the radio, or to false when none
+    // comes within `ms` or the connection ends.
+    _bleFrameWithin(ms) {
+        return new Promise(resolve => {
+            const done = seen => {
+                clearTimeout(timer);
+                if (this._bleFrameSeen === done) this._bleFrameSeen = null;   // a newer attempt may have its own
+                resolve(seen);
+            };
+            const timer = setTimeout(() => done(false), ms);
+            this._bleFrameSeen = done;
+        });
     }
 
     _startConnectionMonitor() {
@@ -2380,13 +2508,17 @@ class MeshCoreApp {
     // RESP_CODE_CLI_REPLY, 29). Resolves to the reply text, false when the
     // firmware answered ERR, or null with no reply.
     async _companionCli1(cmd) {
-        const text = new TextEncoder().encode(cmd);
-        const frame = new Uint8Array(1 + text.length);
-        frame[0] = 66; frame.set(text, 1);
-        const r = await this._companionCall(frame, [29, 1]);
+        const r = await this._companionCall(this._cliFrame(cmd), [29, 1]);
         if (!r) return null;
         if (r[0] === 1) return false;
         return new TextDecoder().decode(r.subarray(1)).replace(/\r/g, '');
+    }
+
+    _cliFrame(cmd) {
+        const text = new TextEncoder().encode(cmd);
+        const frame = new Uint8Array(1 + text.length);
+        frame[0] = 66; frame.set(text, 1);
+        return frame;
     }
 
     // Read both RX gain states and show a switch for each one the board
@@ -2436,16 +2568,19 @@ class MeshCoreApp {
     // CLI "reboot" via CMD_RUN_CLI_COMMAND, else CMD_REBOOT (19) + "reboot".
     // Neither replies — the radio just resets. The CLI route is preferred
     // because CMD_REBOOT first rewrites the contacts file when it has unsaved
-    // changes (on nRF52: delete, rewrite) and resets right after; a reset
-    // landing on that flash write can corrupt the file system, which the
-    // nRF52 core then formats at boot — the node loses its name, key and
-    // settings (seen on a T1000-E). The CLI reboot writes nothing first; the
-    // only cost is contacts not yet saved, which return with their next advert. We then close our side ourselves rather than
-    // wait for the link to die: over a USB-UART bridge (CH340/CP210x) the port
-    // stays open across the reset, and over BLE/TCP the drop can take a while
-    // to be noticed. The closure counts as intended (no alarm), and the
-    // reconnect cycle starts after a few seconds — even with Auto-reconnect
-    // off, since a restart asked for by the user implies "and come back".
+    // changes. On nRF52 a second settings write landing in the middle of that
+    // can corrupt the file system, which is then formatted at boot — the node
+    // loses its name, key and settings (seen on a T1000-E). Firmware up to
+    // v1.19.0 doesn't guard against it, and unsubscribing as we disconnected
+    // used to cause such a write; we no longer do (see _connectToDeviceInner).
+    // The CLI reboot writes nothing first; the only cost is contacts not yet
+    // saved, which return with their next advert. We then close our side
+    // ourselves rather than wait for the link to die: over a USB-UART bridge
+    // (CH340/CP210x) the port stays open across the reset, and over BLE/TCP
+    // the drop can take a while to be noticed. The closure counts as intended
+    // (no alarm), and the reconnect cycle starts after a few seconds — even
+    // with Auto-reconnect off, since a restart asked for by the user implies
+    // "and come back".
     async _restartDevice(confirmed = false) {
         const mode = this.conn.mode;
         if (!this.conn.established || (mode !== 'companion' && mode !== 'repeater')) return;
@@ -2502,18 +2637,23 @@ class MeshCoreApp {
         document.getElementById('femLnaChk')?.addEventListener('change', e => this._setRxGain('radio.fem.rxgain', e.target));
     }
 
-    // A companion is connected and identified (SELF_INFO): show the tools and,
-    // once per connection, ask which protocol version it speaks — the CLI
-    // console needs v14+.
+    // A companion is connected and identified (SELF_INFO): show the tools and
+    // ask which protocol version it speaks — the CLI console needs v14+, and so
+    // does checking the age of the radio's GPS position.
     _onCompanionReady() {
         document.getElementById('toolsWrap')?.classList.remove('hidden');
         // Only once the contact sync is over (finished or given up) — an
         // injected command can stall the dump, and over BLE SELF_INFO arrives
         // before the dump has even started. Its end calls back here.
-        if (!this._devQuerySent && this._contactsSynced && !this._contactsFetchActive) {
-            this._devQuerySent = true;
-            this._sendFrame(new Uint8Array([22, 3])).catch(() => {});   // CMD_DEVICE_QUERY, app protocol v3
-        }
+        if (this._fwVer != null || !this._contactsSynced || this._contactsFetchActive) return;
+        // Unanswered, the question is repeated after 5 s, twice at most (every
+        // SELF_INFO gets us here, so once a second while the position comes
+        // from the radio).
+        const now = Date.now();
+        if (this._devQueries && (this._devQueries >= 3 || this._toolBusy || Math.abs(now - this._devQueryAt) < 5000)) return;
+        this._devQueries++;
+        this._devQueryAt = now;
+        this._sendFrame(new Uint8Array([22, 3])).catch(() => {});   // CMD_DEVICE_QUERY, app protocol v3
     }
 
     // RESP_CODE_DEVICE_INFO: [1] = protocol version code, [60-79] = firmware
@@ -2532,8 +2672,23 @@ class MeshCoreApp {
         if (this.conn.mode !== 'companion') return;
         if (this._companionCli()) {
             this._showRepeaterConsole(true, 'Companion console');
+            if (this._deviceRefreshTimer) this.devicePos.ask();   // the GPS state, if it's wanted
             this._readRxGain();
         }
+        this._updateFwNote();
+        this._updateLocSourceWarning();
+    }
+
+    // What the radio says about its GPS (see device-position.js), null while
+    // unknown. Firmware without the CLI doesn't even get asked.
+    _gpsStatus() {
+        if (this._fwVer != null && !this._companionCli()) return { state: 'unsupported' };
+        return this.devicePos.gps();
+    }
+
+    _handleGpsReply(text) {
+        this.devicePos.gotGps(text);
+        this._updateLocSourceWarning();
         this._updateFwNote();
     }
 
@@ -2557,6 +2712,9 @@ class MeshCoreApp {
         const missing = [];
         if (this._fwVer != null && !this._companionCli())
             missing.push('the RX gain switches and the companion console need firmware v1.18.0 or newer (protocol v14)');
+        // Only of interest while the packets' positions come from the radio.
+        if (this._locSource === 'device' && this._gpsStatus()?.state === 'unsupported')
+            missing.push('checking the age of the radio\'s GPS position needs firmware v1.19.0 or newer');
         const fw = this._fwName ? `firmware ${this._fwName}, protocol v${this._fwVer}` : `protocol v${this._fwVer}`;
         el.textContent = missing.length
             ? `⚠ Older companion firmware (${fw}): ${missing.join('; ')}. Update the radio's firmware to use it.`
@@ -2566,7 +2724,8 @@ class MeshCoreApp {
 
     _hideCompanionTools() {
         document.getElementById('toolsWrap')?.classList.add('hidden');
-        this._devQuerySent = false;
+        this.devicePos.reset();
+        this._devQueries = 0;
         this._contactsSynced = false;
         this._fwVer = null;
         this._fwName = null;
@@ -2952,7 +3111,12 @@ class MeshCoreApp {
             new DataView(cmd.buffer).setUint32(1, lastmod, true);
         this._armContactsWatchdog();
         try { await this._sendFrame(cmd); }
-        catch (e) { this._setContactsError('Contact request failed: ' + (e?.message || e)); }
+        catch (e) {
+            this._setContactsError('Contact request failed: ' + (e?.message || e));
+            // Let the watchdog repeat it, or give up in the end: all the polls
+            // wait for this fetch to be over.
+            this._armContactsWatchdog();
+        }
     }
 
     _armContactsWatchdog() {
@@ -3329,11 +3493,18 @@ class MeshCoreApp {
     // --- Data handling ---
 
     handleData(event) {
+        this._bleFrameSeen?.(true);
         this.handlePayload(new Uint8Array(event.target.value.buffer));
     }
 
     handlePayload(payload) {
         const pushCode = payload[0];
+        // The reply to our own question about the GPS is told apart by its tag,
+        // whatever else is waiting for a CLI reply (29) at the moment.
+        if (pushCode === 29) {
+            const gps = gpsReplyText(new TextDecoder().decode(payload.subarray(1)));
+            if (gps != null) { this._handleGpsReply(gps); return; }
+        }
         // Reply to a Radio tools / console command (see _companionCall):
         // RESP_CODE_OK/ERR/SENT/CLI_REPLY are only ever awaited there.
         if (this._toolWaiter?.codes.includes(pushCode)) { this._toolWaiter.resolve(payload); return; }
@@ -3405,10 +3576,21 @@ class MeshCoreApp {
         // PUSH_CODE_NEW_ADVERT = 0x8A — device heard an advert from a node not yet in contacts
         if (pushCode === 0x8a) { this._parseContact(payload); return; }
 
+        // The rest are packets, stamped with a position as they are processed.
+        // When it is the radio's and the last reading is too old, the packet
+        // waits a moment for a new one (see device-position.js).
+        if (this._collecting && this._locSource === 'device' && PACKET_PUSHES.has(pushCode)
+            && this.devicePos.hold(payload)) return;
+        this._handlePacketFrame(payload);
+    }
+
+    // A frame with a received packet; `at` = when it arrived, if not just now.
+    _handlePacketFrame(payload, at = Date.now()) {
+        const pushCode = payload[0];
         // PUSH_CODE_CONTROL_DATA (0x8E) may carry a DISCOVER_RESP (ctl_type 0x9X)
         // Format: [0x8E, snr*4, rssi, path_len, ctl_type, ...payload]
         if (pushCode === 0x8e && payload.length >= 5 && (payload[4] & 0xF0) === 0x90) {
-            this._handleDiscoverResp(payload);
+            this._handleDiscoverResp(payload, at);
             return;
         }
         // Only the three known LoRa RX push codes carry the SNR/RSSI/path
@@ -3422,7 +3604,7 @@ class MeshCoreApp {
             this._handleAdvertPush(payload);
             return;
         } else if (pushCode === 0x89) {
-            this._handleTracePush(payload);
+            this._handleTracePush(payload, at);
             return;
         } else {
             return;
@@ -3435,7 +3617,7 @@ class MeshCoreApp {
         try {
             const rawHex = this._bufferToHex(loraPacket.buffer);
             const packet = MeshCoreDecoder.decode(rawHex);
-            if (packet.isValid) this._processPacket(packet, rawHex, snr, rssi);
+            if (packet.isValid) this._processPacket(packet, rawHex, snr, rssi, at);
         } catch (e) { console.error('Decode error:', e); }
     }
 
@@ -3455,6 +3637,8 @@ class MeshCoreApp {
         const lat = ((payload[36] | (payload[37] << 8) | (payload[38] << 16) | (payload[39] << 24)) | 0) / 1e6;
         const lon = ((payload[40] | (payload[41] << 8) | (payload[42] << 16) | (payload[43] << 24)) | 0) / 1e6;
         this._setDeviceLocation(lat, lon);
+        this.devicePos.gotPosition();
+        this._updateLocSourceWarning();
         if (payload.length >= 58) {
             const dv = new DataView(payload.buffer, payload.byteOffset);
             const freqKhz = dv.getUint32(48, true);
@@ -3572,15 +3756,8 @@ class MeshCoreApp {
             return;
         }
         if (this._deviceRefreshTimer) return;   // already polling — don't restart or double-poll
-        const poll = () => {
-            // Never poll while contacts are being fetched: re-issuing APP_START
-            // mid-stream disrupts the companion's contact dump and stalls it.
-            if (this.conn.mode === 'companion' && this._canSend() && !this._contactsFetchActive) {
-                this.sendAppStart().catch(() => {});   // its SELF_INFO reply refreshes the position
-            }
-        };
-        poll();                                        // refresh now so toggling the marker updates immediately
-        this._deviceRefreshTimer = setInterval(poll, 1000);
+        this.devicePos.ask();                          // refresh now so toggling the marker updates immediately
+        this._deviceRefreshTimer = setInterval(() => this.devicePos.ask(), 1000);
     }
 
     // Record the connected device's own configured position and place it on the
@@ -3595,7 +3772,7 @@ class MeshCoreApp {
         // 0x80: existing contact re-heard — redundant with the 0x88 Flood Advert that fires alongside it
     }
 
-    _handleDiscoverResp(payload) {
+    _handleDiscoverResp(payload, at) {
         // Outer 0x8E header: [code, snr*4, rssi, path_len]
         // Inner control_data: [0x9X (X=adv_type), snr_remote, tag(4 LE), pub_key (32 or 8)]
         const ourSnrByte = payload[1];
@@ -3635,12 +3812,13 @@ class MeshCoreApp {
 
         // Like the paired DSC row (dropped by _ingestPacket while stopped), the
         // sent SNR is recorded only while collecting.
-        const now = Date.now();
+        const now = at;
+        const here = this._myLocation();
         if (this._collecting) {
             // Record uplink SNR in the Sent SNR History chart and 3D map. Persist the
             // capture position too, so the map can show outgoing SNR from disk
             // (clustered, surviving reload/export) the same way it shows incoming.
-            const sentLoc = this.signalMap?.currentLocation() ?? null;
+            const sentLoc = here.lat != null ? here : null;
             // Canonicalise the column so the live star shares the exact column key
             // the table/other charts use (and that disk-loaded sent points resolve to
             // via _resolveColReadonly). Using the raw prefix could select a
@@ -3655,7 +3833,7 @@ class MeshCoreApp {
             }
         }
 
-        // Each DSC response → new row in Received Packets; always use current time so order is correct.
+        // Each DSC response → new row in Received Packets, at the time it arrived.
         // Column = the responding node's pub key prefix so all its DSC responses share one column.
         // Unique across sessions: the counter restarts at 0 on every launch and
         // clear, so a plain 'DSC:<n>' collided with the DSC:1… rows of a resumed
@@ -3663,14 +3841,14 @@ class MeshCoreApp {
         // and the new node's name / key were lost.
         const dscHash = 'DSC:' + Date.now().toString(36) + '-' + (++this._dscSeq);
         const rawHex = Array.from(payload).map(b => b.toString(16).padStart(2, '0')).join('');
-        this._ingestPacket(dscHash, pubKeyHex, typeName + ' DSC', rawHex, ourSnr, ourRssi, meta, null, { remoteSnr, ...this._myLocation() });
+        this._ingestPacket(dscHash, pubKeyHex, typeName + ' DSC', rawHex, ourSnr, ourRssi, meta, null, { remoteSnr, ...here, timestamp: at });
     }
 
     // PUSH_CODE_TRACE_DATA layout: [0]=0x89, [1]=reserved, [2]=path_len (bytes
     // of path hashes), [3]=flags (bits 0-1: hash size = 1 << n, firmware
     // v1.11+), [4-7]=tag, [8-11]=auth, then the path hashes, one SNR byte per
     // hop (signed, ×4) and a final SNR (the last hop as heard by this radio).
-    _handleTracePush(payload) {
+    _handleTracePush(payload, at) {
         if (payload.length < 12) return;
         const pathLen = payload[2];
         const hashSize = 1 << (payload[3] & 0x03);
@@ -3692,7 +3870,7 @@ class MeshCoreApp {
         const lastSnr = snrs[snrs.length - 1];
         const hash = 'TR:' + tag.toString(16).toUpperCase().padStart(8, '0');
         const meta = { pathLen: hops, tag, snrs };
-        this._ingestPacket(hash, repeaterCol, 'Trace', null, lastSnr, null, meta, null, this._myLocation());
+        this._ingestPacket(hash, repeaterCol, 'Trace', null, lastSnr, null, meta, null, { ...this._myLocation(), timestamp: at });
         this._traceWaiters?.get(tag)?.({ ids, snrs });
     }
 
@@ -3702,7 +3880,7 @@ class MeshCoreApp {
             .join('');
     }
 
-    _processPacket(packet, rawHex, snr, rssi) {
+    _processPacket(packet, rawHex, snr, rssi, at) {
         const payloadRaw = packet.payload?.raw;
         const hash = payloadRaw ? this._hashPayload(payloadRaw) : packet.messageHash;
         const repeater = this._extractRepeater(packet);
@@ -3734,7 +3912,7 @@ class MeshCoreApp {
         this._ingestContactFromPacket(packet);
 
         if (hash && repeater) {
-            this._ingestPacket(hash, repeater, type, rawHex, snr, rssi, meta, packet, this._myLocation());
+            this._ingestPacket(hash, repeater, type, rawHex, snr, rssi, meta, packet, { ...this._myLocation(), timestamp: at });
         }
     }
 
@@ -3936,28 +4114,34 @@ class MeshCoreApp {
 
     // Warn next to the "Packet position from" setting while packets are being
     // captured but the chosen source has no fix — they'd silently land off the
-    // 3D map. Re-evaluated by the 2 s tick (position/collecting changes) and
-    // immediately on a source switch.
+    // 3D map. For the radio's position it also says what is known about its
+    // GPS. Re-evaluated by the 2 s tick (position/collecting changes) and
+    // immediately on a source switch or news about the GPS.
     _updateLocSourceWarning() {
         const el = document.getElementById('locSourceWarn');
         if (!el) return;
+        const device = this._locSource === 'device';
         const { lat, lon } = this._myLocation();
-        const show = this._collecting && (lat == null || lon == null);
-        el.classList.toggle('hidden', !show);
-        if (show) {
-            // Tap opens the explanation via the help-tip system (see the
-            // .help-tap handling in _initHelpSystem) — the title attribute
-            // alone would be desktop-hover only, invisible on a phone.
-            // Only the embedded ? icon opens the tip — consistent with every
-            // other setting; the text itself is not a tap target.
-            el.querySelector('.help-icon')?.setAttribute('data-help',
-                this._locSource === 'device' ? 'loc-warn-device' : 'loc-warn-phone');
-            el.title = this._locSource === 'device'
-                ? 'Packets are being captured WITHOUT a position: the connected MeshCore '
-                  + 'device reports none (no GPS fix, no configured position). '
-                  + 'They will not appear on the 3D map.'
-                : 'Packets are being captured WITHOUT a position: no phone/browser GPS fix '
-                  + '(location not enabled, or no fix yet). '
+        const gps = device ? gpsNote(this._gpsStatus()) : null;
+        const note = !this._collecting ? null
+            : (lat == null || lon == null) && !gps?.warn
+                ? { text: '⚠ no position', warn: true, help: device ? 'loc-warn-device' : 'loc-warn-phone' }
+                : gps;
+        el.classList.toggle('hidden', !note);
+        if (note) {
+            el.querySelector('.loc-source-text').textContent = note.text;
+            el.classList.toggle('loc-source-info', !note.warn);
+            // Tap opens the explanation via the help-tip system (see
+            // _initHelpSystem) — the title attribute alone would be
+            // desktop-hover only, invisible on a phone. Only the embedded ?
+            // icon opens the tip — consistent with every other setting; the
+            // text itself is not a tap target.
+            el.querySelector('.help-icon')?.setAttribute('data-help', note.help);
+            el.title = !note.warn ? ''
+                : 'Packets are being captured WITHOUT a position: '
+                  + (!device ? 'no phone/browser GPS fix (location not enabled, or no fix yet). '
+                    : gps?.warn ? 'the radio\'s GPS has no current fix. '
+                    : 'the connected MeshCore device reports none (no GPS fix, no configured position). ')
                   + 'They will not appear on the 3D map.';
         }
     }
@@ -3966,12 +4150,14 @@ class MeshCoreApp {
     // stamp onto a freshly received live packet. This is the single point that
     // decides WHERE that position comes from (the "Packet position" map
     // setting): the phone/browser GPS watch living in the 3D map, or the
-    // position the connected MeshCore device itself reports (kept fresh by the
-    // 1 Hz poll in _updateDeviceLocationRefresh).
+    // position the connected MeshCore device itself reports (kept fresh by
+    // devicePos) — unless the radio's GPS has no current fix: what it reports
+    // then is where it was some time ago.
     _myLocation() {
-        const l = this._locSource === 'device'
-            ? this.signalMap?.deviceLocation()
-            : this.signalMap?.currentLocation();
+        const device = this._locSource === 'device';
+        const l = !device ? this.signalMap?.currentLocation()
+            : isGpsStale(this._gpsStatus()) ? null
+            : this.signalMap?.deviceLocation();
         return { lat: l?.lat ?? null, lon: l?.lon ?? null };
     }
 
@@ -3986,7 +4172,8 @@ class MeshCoreApp {
     //   'import' — a CSV row: counted and persisted, no live-UI/sound path;
     //   'replay' — startup replay from disk: like import, but nothing is
     //              written back (it all CAME from disk).
-    // Other opts: timestamp (import/replay carry the stored time), lat/lon
+    // Other opts: timestamp (import/replay carry the stored time, a companion's
+    // packet its arrival — it may have waited, see device-position.js), lat/lon
     // (capture position), remoteSnr (uplink SNR from a DSC response).
     _ingestPacket(hash, repeater, type, rawHex, snr, rssi, meta = {}, packet = null, opts = {}) {
         const source = opts.source ?? 'live';
@@ -5848,6 +6035,7 @@ class MeshCoreApp {
     // registry (the resume prompt keys off its packet count) right away instead
     // of on the next flush/heartbeat timer.
     _persistOnHide() {
+        this.devicePos.release();
         try { this.model.persistNow(); } catch (_) {}
         this._dbHeartbeat();
     }
@@ -7838,28 +8026,21 @@ class MeshCoreApp {
             return;
         }
 
-        // Grab refs before onDisconnected nulls them
+        this._bleAttempt = null;   // an attempt still under way ends here
+        // Grab it before onDisconnected nulls it
         const device = this.device;
-        const txChar = this.txCharacteristic;
 
         // Remove ALL event listeners synchronously before any async BLE operation so that
-        // notifications arriving during stopNotifications / gatt.disconnect can't update the UI.
+        // notifications arriving during gatt.disconnect can't update the UI.
         if (this._onGattDisconnected && device) {
             device.removeEventListener('gattserverdisconnected', this._onGattDisconnected);
             this._onGattDisconnected = null;
         }
-        if (this._onDataReceived) {
-            txChar?.removeEventListener('characteristicvaluechanged', this._onDataReceived);
-            this._onDataReceived = null;
-        }
+        this._bleUnlisten?.();
         // Hide battery immediately — no BLE events can re-show it after this point
         if (this.batteryEl) this.batteryEl.classList.add('hidden');
 
-        // stopNotifications BEFORE gatt.disconnect() so Chrome fully releases the notify pipe
-        if (txChar) {
-            try { await txChar.stopNotifications(); } catch (e) { console.warn('stopNotifications:', e); }
-        }
-
+        // No stopNotifications() first — see _connectToDeviceInner.
         if (device?.gatt) {
             await new Promise(resolve => {
                 const onDisc = () => { device.removeEventListener('gattserverdisconnected', onDisc); resolve(); };
@@ -7881,7 +8062,17 @@ class MeshCoreApp {
         this.onDisconnected();
     }
 
+    // The page is going away. Chrome ends a page's subscriptions before its
+    // connections, i.e. it would unsubscribe from the radio (which we avoid,
+    // see _connectToDeviceInner) — so close the connection first. Not in the
+    // Android app: there the link isn't Chrome's.
+    _closeBleOnLeave() {
+        if (this.device?.gatt && !window.__MESHCORE_NATIVE__) this.disconnect();
+    }
+
     onDisconnected() {
+        this._bleFrameSeen?.(false);
+        this.devicePos.release();   // while the position and the capture still stand
         this.releaseWakeLock();
         this._stopRepeaterPolling();
         clearInterval(this._wifiWatchdog); this._wifiWatchdog = null;
@@ -7896,11 +8087,7 @@ class MeshCoreApp {
             this.device?.removeEventListener('gattserverdisconnected', this._onGattDisconnected);
             this._onGattDisconnected = null;
         }
-        if (this._onDataReceived) {
-            this.txCharacteristic?.removeEventListener('characteristicvaluechanged', this._onDataReceived);
-            this._onDataReceived = null;
-        }
-        this.txCharacteristic = null;
+        this._bleUnlisten?.();
         this.bleRxCharacteristic = null;
         // A BLE attempt that failed half-way (e.g. no NUS service, a rejected
         // notification setup) leaves the GATT link up — the radio then stops
@@ -8020,10 +8207,15 @@ document.addEventListener('visibilitychange', () => {
         // Returned to a session the phone silently dropped in the background?
         // Retry now rather than waiting for the next reconnect tick / BT event.
         monitor?._maybeReconnect?.();
+        // The once-a-second position poll may have stood still meanwhile.
+        if (monitor?._deviceRefreshTimer) monitor.devicePos.ask();
     } else {
         monitor?.releaseWakeLock();
         monitor?._persistOnHide?.();
     }
 });
 // Leaving the page (close, reload, bfcache): same write-now as going hidden.
-window.addEventListener('pagehide', () => monitor?._persistOnHide?.());
+window.addEventListener('pagehide', () => {
+    monitor?._persistOnHide?.();
+    monitor?._closeBleOnLeave?.();
+});
