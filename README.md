@@ -108,6 +108,8 @@ Each BLE notification (and each write) carries exactly one complete frame — no
 
 The app subscribes to the notify characteristic when it connects and doesn't unsubscribe when it disconnects. An nRF52 radio saves every change of the subscription to its flash; if it is saving its contacts at that moment, firmware up to v1.19.0 can lose its settings. A subscription that stays on causes no such write.
 
+Frames are written without response. If a newly connected radio stays silent for 5 s, the app switches to writes *with* response for that connection and greets it again (`CMD_APP_START`), every 5 s until it answers. An ESP32 that isn't paired yet drops writes without response silently; it refuses only the other kind, and that is what makes the system ask for the PIN. A Pico W accepts nothing but writes with response.
+
 ### USB — Web Serial
 
 Opened at **115200 baud**. The byte stream is split into frames with a 3-byte header:

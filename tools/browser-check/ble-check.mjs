@@ -65,7 +65,9 @@ class Radio {
         this.ignore = 0;            // how many frames from the app to leave without a reply…
         this.deafTo = null;         // …or which: (frame) => boolean
         this.delays = [];           // how long the next replies take (ms); then 15 each
-        this.failSubscribe = 0;     // how many subscriptions to refuse (as a radio not paired yet does)
+        this.failSubscribe = 0;     // how many subscriptions to refuse (as an nRF52 not paired yet does)
+        this.pin = 0;               // an ESP32 not paired yet: how long the user takes to enter the PIN (ms)
+        this.ackOnly = false;       // a Pico W: takes only writes with response
         this.linkUp = null;         // a promise the connection waits for
         Object.assign(this, opts);
         this.log = [];              // { t, op: 'subscribe' | 'unsubscribe' | 'write', data }
@@ -142,8 +144,14 @@ async function world(radio, fn, { source = null, nearby = [] } = {}) {
                 await page.evaluate(on => { window.__receiver = on ? window.__subscribing[0] : null; }, op === 'subscribe').catch(() => {});
             }
             else await sleep(10);
+            // An unpaired ESP32 silently drops a write without response. One
+            // with response it refuses, so the system asks for the PIN and then
+            // writes again; the page sees none of that but the time it takes.
+            const ack = e.writeType !== 'write-without-response';
+            const dropped = op === 'write' && !ack && (radio.pin > 0 || radio.ackOnly);
+            if (op === 'write' && ack && radio.pin > 0) { await sleep(radio.pin); radio.pin = 0; }
             await ble('simulateCharacteristicOperationResponse', { characteristicId: e.characteristicId, type: e.type, code: refused ? 5 : 0 }).catch(() => {});
-            if (op !== 'write') return;
+            if (op !== 'write' || dropped) return;
             for (const frame of radio.replies(data)) {
                 await sleep(radio.delays.shift() ?? 15);
                 if (radio.subscribed) await send(frame);
@@ -184,19 +192,21 @@ async function world(radio, fn, { source = null, nearby = [] } = {}) {
             // On Windows and Android it refuses a write while another one is
             // under way. (Elsewhere it doesn't, but an nRF52 radio takes two
             // frames arriving together for one.)
-            const write = proto.writeValueWithoutResponse;
             let writing = false;
             window.__refused = [];
             window.__refuse = null;      // (frame) => boolean, to refuse one on purpose
-            proto.writeValueWithoutResponse = async function (data) {
-                if (writing || window.__refuse?.(data)) {
-                    window.__refused.push(data[0]);
-                    throw new DOMException('GATT operation already in progress.', 'NetworkError');
-                }
-                writing = true;
-                try { return await write.call(this, data); }
-                finally { writing = false; }
-            };
+            for (const name of ['writeValueWithoutResponse', 'writeValueWithResponse']) {
+                const write = proto[name];
+                proto[name] = async function (data) {
+                    if (writing || window.__refuse?.(data)) {
+                        window.__refused.push(data[0]);
+                        throw new DOMException('GATT operation already in progress.', 'NetworkError');
+                    }
+                    writing = true;
+                    try { return await write.call(this, data); }
+                    finally { writing = false; }
+                };
+            }
         });
 
         // Records whether the page closes the connection itself as it goes away.
@@ -229,7 +239,8 @@ async function world(radio, fn, { source = null, nearby = [] } = {}) {
             },
             pick(address = radio.address) { offered = []; wanted = address; return page.click('#connectBtn', { timeout: 3000 }); },
             status: () => page.textContent('#statusText'),
-            connected: (timeout = 4000) => page.waitForFunction(() => /^Connected/.test(document.getElementById('statusText').textContent), null, { timeout }).then(() => true, () => false),
+            connected: (timeout = 4000) => page.waitForFunction(() => /^Connected \(/.test(document.getElementById('statusText').textContent), null, { timeout }).then(() => true, () => false),
+            unanswered: (timeout = 8000) => page.waitForFunction(() => document.getElementById('statusText').textContent === 'Connected, no answer yet', null, { timeout }).then(() => true, () => false),
             disconnected: (timeout = 4000) => page.waitForFunction(() => /^Disconnected/.test(document.getElementById('statusText').textContent), null, { timeout }).then(() => true, () => false),
             async connect() { await w.pick(); return w.connected(); },
             // "Disconnect", or "Cancel" while connecting
@@ -377,18 +388,43 @@ const scenarios = {
     async 'a device that never answers'(check) {
         await world(new Radio({ name: 'Bangle.js', ignore: Infinity }), async w => {
             await w.pick();
-            const ok = await w.connected(13000);
-            check('it is not called a companion', ok && await w.status() === 'Connected, no answer yet', await w.status());
-            check('…nor remembered', await w.saved() === '', await w.saved());
-            check('…and the page says so', /doesn't answer/.test(await w.page.textContent('#emptyState')), await w.page.textContent('#emptyState'));
-            // It was a radio waiting for its PIN after all.
-            w.radio.ignore = 0;
-            await w.send([12, 0x74, 0x0e, 0, 0, 0, 0, 0, 0, 0, 0]);
-            await sleep(100);
-            check('once it says something, it is', await w.status() === 'Connected (companion)' && await w.saved() === 'Bangle.js', `${await w.status()}, saved ${await w.saved()}`);
-            check('it can be disconnected', await w.disconnect());
+            check('the page says so', await w.unanswered() && /doesn't answer/.test(await w.page.textContent('#emptyState')), await w.status());
+            await sleep(6000);
+            check('…it is neither called a companion nor remembered', await w.status() === 'Connected, no answer yet' && await w.saved() === '', `${await w.status()}, saved ${await w.saved()}`);
+            check('…and gets nothing but the greeting, every 5 s', w.radio.count('write', 1) === 3 && w.radio.count('write') === 3 && w.radio.count('unsubscribe') === 1,
+                w.radio.log.map(e => e.op === 'write' ? e.data[0] : e.op).join());
+            await w.drop();
+            check('losing it raises no alarm', await w.disconnected() && !await w.page.isVisible('#disconnectAlarm'));
             check('no errors', !w.errors.length && !w.dialogs.length, [...w.errors, ...w.dialogs].join(' | '));
         });
+    },
+
+    async 'the first connection to an ESP32 has to pair'(check) {
+        await world(new Radio({ pin: 7000 }), async w => {
+            await w.pick();
+            const hint = await w.unanswered() && /PIN/.test(await w.page.textContent('#emptyState'));
+            const ok = await w.connected(9000) && await w.contacts();
+            check('the PIN is asked for, and then all goes on as usual', hint && ok, `hint ${hint}, ${await w.status()}`);
+            await w.settled();
+            check('…with the name, the position and the firmware of the radio', await w.page.textContent('#connectedDeviceName') === 'MeshCore-test'
+                && await w.page.evaluate(() => window.__mcApp._selfPubKey != null && window.__mcApp._fwVer === 14) && await w.saved() === 'MeshCore-test',
+                `${await w.page.textContent('#connectedDeviceName')}, saved ${await w.saved()}`);
+            check('no errors', !w.errors.length && !w.dialogs.length, [...w.errors, ...w.dialogs].join(' | '));
+            await w.disconnect();
+            const t = Date.now();
+            check('paired, it connects right away', await w.connect() && Date.now() - t < 3000, `${Date.now() - t} ms`);
+        });
+    },
+
+    async 'a radio that wants every frame acknowledged (Pico W)'(check) {
+        await world(new Radio({ ackOnly: true }), async w => {
+            await w.pick();
+            check('it connects and reads the contacts', await w.connected(9000) && await w.contacts(), await w.status());
+            await w.settled();
+            check('…once each', w.radio.count('write', 4) === 1 && w.radio.count('write', 22) === 1);
+            check('…and packets get its position', (await w.packet())?.lat === 50.1);
+            check('no errors', !w.errors.length && !w.dialogs.length, [...w.errors, ...w.dialogs].join(' | '));
+        }, { source: 'device' });
     },
 
     async 'a silent radio'(check) {
@@ -397,7 +433,7 @@ const scenarios = {
             await w.pick();
             const ok = await w.connected(9000), took = Date.now() - t;
             const ops = w.radio.log.map(e => e.op === 'write' ? e.data[0] : e.op).slice(0, 5).join();
-            check('after 5 s the subscription is renewed, once', ok && took >= 5000 && ops === 'subscribe,1,unsubscribe,subscribe,1', `connected ${ok} after ${took} ms: ${ops}`);
+            check('after 5 s the subscription is renewed', ok && took >= 5000 && ops === 'subscribe,1,unsubscribe,subscribe,1', `connected ${ok} after ${took} ms: ${ops}`);
             await w.disconnect();
             check('…and that is the only time', w.radio.count('unsubscribe') === 1, `unsubscribe ${w.radio.count('unsubscribe')}`);
         });

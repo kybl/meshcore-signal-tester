@@ -66,10 +66,10 @@ const BLE_FILTERS = [
 ];
 const BLE_OPTIONAL_SERVICES = [NUS_SERVICE, '0000180f-0000-1000-8000-00805f9b34fb'];
 
-// How long a newly connected radio may stay silent before we take the
-// notification subscription for dead and renew it. Normally it answers within
-// a fraction of a second, but it can be busy writing to its flash for 2–3 s —
-// the worst moment to unsubscribe (see _connectToDeviceInner).
+// How long to wait for a newly connected radio to answer before we ask again
+// and, the first time, look for the reason (see _connectToDeviceInner). Normally
+// it answers within a fraction of a second, but it can be busy writing to its
+// flash for 2–3 s — the worst moment to renew the subscription.
 const BLE_SILENCE_MS = 5000;
 
 // Frames from a companion that carry a received packet (see handlePayload):
@@ -87,7 +87,8 @@ class MeshCoreApp {
         this._bleAttempt = null;           // token of the newest BLE connection attempt — see connectToDevice
         this._bleSubscribers = new Map();  // device id → Set of the characteristic objects that may have its subscription — see _bleListen
         this._bleUnlisten = null;
-        this._bleFrameSeen = null;         // called with true on the next frame, false when the connection ends
+        this._bleFrameSeen = null;         // called with true on the next frame, false when the connection ends — see _bleHello
+        this._bleAck = false;              // send to this radio with acknowledgement (write *with* response) — see _connectToDeviceInner
         // The connection LIFECYCLE — transport kind ('ble'/'serial'), companion/
         // repeater mode, established/intentional/surprise bookkeeping — lives in
         // ConnectionState, and the auto-reconnect try/backoff/give-up cycle in
@@ -1709,23 +1710,26 @@ class MeshCoreApp {
         if (gone()) return;
         this._bleListen(holders);
 
-        let heard = this._bleFrameWithin(BLE_SILENCE_MS);
-        await this.sendAppStart();
-        if (gone()) return;
-        let answers = await heard;
-        // Silence: the browser may be holding on to a dead subscription from an
-        // earlier session (the reason we used to reset it on every connect).
-        if (!answers) {
+        const say = t => { const p = this.emptyState?.querySelector('p'); if (p) p.textContent = t; };
+        this._bleAck = false;
+        for (let first = true; !await this._bleHello(); first = false) {
             if (gone()) return;
-            console.warn('The radio is silent — renewing the notification subscription');
+            if (!first) continue;
+            // Silence. Perhaps this is no MeshCore radio: the list offers any
+            // device with this Bluetooth service.
+            this.updateStatus('Connected, no answer yet', 'connecting');
+            say('Connected, but the device doesn\'t answer yet. If you are asked for a PIN, enter the radio\'s. If nothing happens, it may not be a MeshCore companion radio.');
+            // Or it is an ESP32 we aren't paired with. It drops what we send
+            // without a word; only when we want an acknowledgement does it
+            // refuse, and that makes the phone or computer ask for the PIN.
+            // (A Pico W takes nothing without acknowledgement, paired or not.)
+            this._bleAck = true;
+            // Or the browser is holding on to a dead subscription from an
+            // earlier session (the reason we used to reset it on every connect).
             try { await txCharacteristic.stopNotifications(); } catch (e) {}
             if (gone()) return;
             await txCharacteristic.startNotifications();
             if (gone()) return;
-            heard = this._bleFrameWithin(BLE_SILENCE_MS);
-            await this.sendAppStart();
-            if (gone()) return;
-            answers = await heard;
         }
         if (gone()) return;
         await new Promise(r => setTimeout(r, 300));
@@ -1743,27 +1747,12 @@ class MeshCoreApp {
 
         this._startBatteryPoll();
         this._stopPairingWatch(); this._hideDisconnectAlarm();
-        const say = t => { const p = this.emptyState?.querySelector('p'); if (p) p.textContent = t; };
-        const accept = () => {
-            this._setConnectedDeviceName(this.saveDevice(device));
-            // Upgrade the (possibly stale) cached name to the live GAP name if the
-            // device was renamed since it was saved — fire-and-forget.
-            this._refreshBleName(device, server);
-            this.updateStatus('Connected (companion)', 'connected');
-            say('Connected. Waiting for first RX log…');
-        };
-        if (answers) accept();
-        else {
-            // Perhaps not a MeshCore radio — the list offers any device with
-            // this Bluetooth service — or one still waiting for its PIN. So
-            // stay connected, but call it a companion, and remember it, only
-            // once it says something.
-            this._lastConnectedId = device.id;   // for auto-reconnect
-            this._setConnectedDeviceName(device.name || '');
-            this.updateStatus('Connected, no answer yet', 'connected');
-            say('Connected, but the device doesn\'t answer. If it is waiting for its PIN, enter it. Otherwise it may not be a MeshCore companion radio.');
-            this._bleFrameSeen = seen => { this._bleFrameSeen = null; if (seen) accept(); };
-        }
+        this._setConnectedDeviceName(this.saveDevice(device));
+        // Upgrade the (possibly stale) cached name to the live GAP name if the
+        // device was renamed since it was saved — fire-and-forget.
+        this._refreshBleName(device, server);
+
+        this.updateStatus('Connected (companion)', 'connected');
         this._setActiveTransportBtn('ble', 'Disconnect', () => this.disconnect());
         this._updateSoundHighlight();
         this._collecting = true;
@@ -1771,6 +1760,7 @@ class MeshCoreApp {
         // a surprise disconnect and should raise the alarm.
         this.conn.finalise();
         this._updatePauseBtn();
+        say('Connected. Waiting for first RX log…');
         this._startConnectionMonitor();
     }
 
@@ -1796,18 +1786,23 @@ class MeshCoreApp {
         };
     }
 
-    // Resolves to true with the next frame from the radio, or to false when none
-    // comes within `ms` or the connection ends.
-    _bleFrameWithin(ms) {
-        return new Promise(resolve => {
-            const done = seen => {
-                clearTimeout(timer);
-                if (this._bleFrameSeen === done) this._bleFrameSeen = null;   // a newer attempt may have its own
-                resolve(seen);
-            };
-            const timer = setTimeout(() => done(false), ms);
-            this._bleFrameSeen = done;
-        });
+    // Say hello (APP_START) and wait for the radio to answer: true with the next
+    // frame from it, false when none comes for BLE_SILENCE_MS or the connection
+    // ends.
+    async _bleHello() {
+        let answer, timer;
+        const answered = new Promise(resolve => { answer = resolve; });
+        this._bleFrameSeen = answer;
+        try {
+            // With acknowledgement, this waits until the user has entered the
+            // PIN, and it may fail for taking too long — so just try again then.
+            try { await this.sendAppStart(); } catch (e) { if (!this._bleAck) throw e; }
+            timer = setTimeout(() => answer(false), BLE_SILENCE_MS);
+            return await answered;
+        } finally {
+            clearTimeout(timer);
+            if (this._bleFrameSeen === answer) this._bleFrameSeen = null;   // a newer attempt may have its own
+        }
     }
 
     _startConnectionMonitor() {
@@ -3029,13 +3024,14 @@ class MeshCoreApp {
         return this._serialWriteBytes(frame);
     }
 
-    // Transport-agnostic frame send: raw notification write over BLE, or
+    // Transport-agnostic frame send: raw characteristic write over BLE, or
     // length-prefixed frame over serial.
     async _sendFrame(bytes) {
         if (this.conn.transportKind === 'serial') {
             await this._serialSendFrame(bytes);
         } else if (this.bleRxCharacteristic) {
-            await this.bleRxCharacteristic.writeValueWithoutResponse(bytes);
+            await (this._bleAck ? this.bleRxCharacteristic.writeValueWithResponse(bytes)
+                                : this.bleRxCharacteristic.writeValueWithoutResponse(bytes));
         }
     }
 
@@ -7937,7 +7933,7 @@ class MeshCoreApp {
     // signal that it's armed but mostly quiet. No-op outside the Android wrapper.
     _refreshNativeStatus() {
         let text = this._lastStatusText || '';
-        if (this._canSend()) {
+        if (this._canSend() && this.conn.established) {
             const mode = this.soundSelect?.value || 'off';
             if (!this._collecting) text += ' — paused';
             else if (mode === 'disconnect') text = '(🔊) ' + text;   // alarm-only → parenthesised
