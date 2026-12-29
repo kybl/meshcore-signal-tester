@@ -34,7 +34,7 @@ MeshCoreDecoder.addChannelKey(MeshCoreDecoder.PUBLIC_CHANNEL_KEY);
 // Between releases this carries a "-dev" suffix (the version being worked
 // towards), shown highlighted in the header so a test build is never mistaken
 // for a release; the release commit drops the suffix.
-const APP_VERSION = '1.3.4';
+const APP_VERSION = '1.3.5-dev';
 
 // Contact-sync resilience. The companion streams its whole contact list as a
 // burst of frames after one CMD_GET_CONTACTS; over BLE that burst can overflow
@@ -1361,10 +1361,36 @@ class MeshCoreApp {
 
     // --- Bluetooth connection ---
 
+    // Why navigator.bluetooth is missing, and what helps. "Use Chrome or Edge"
+    // is right on Windows, macOS and Android, but a dead end on two platforms:
+    //  - iPhone/iPad: every regular browser there runs on Safari's engine, so
+    //    Chrome and Edge lack the API too. (iPadOS Safari claims to be a Mac;
+    //    its touch points give it away.)
+    //  - Linux: Chrome has the API but keeps it behind a flag. Not said on an
+    //    insecure page, where it is missing even with the flag on — the general
+    //    text names the HTTPS requirement.
+    _bluetoothUnavailableMessage() {
+        const ua = navigator.userAgent || '';
+        const ios = /iPhone|iPad|iPod/.test(ua)
+            || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
+        if (ios) {
+            return 'Bluetooth is not available in this browser.\n\n'
+                + 'On iPhone and iPad, regular browsers don\'t support Web Bluetooth. '
+                + 'That includes Chrome and Edge, which use Safari\'s engine there. '
+                + 'Please use Chrome or Edge on a computer, or the Android app.';
+        }
+        if (/Linux/.test(ua) && !/Android/.test(ua) && window.isSecureContext) {
+            return 'Bluetooth is not available in this browser.\n\n'
+                + 'On Linux, use Chrome and turn Web Bluetooth on first (it is off by default): '
+                + 'open chrome://flags/#enable-web-bluetooth, choose Enabled and restart the browser.';
+        }
+        return 'Web Bluetooth API is not available.\n\nRequirements:\n• Chrome or Edge browser\n• Page must be served over HTTPS or localhost';
+    }
+
     async connectBluetooth() {
         this._cancelAutoReconnect();
         if (!navigator.bluetooth) {
-            alert('Web Bluetooth API is not available.\n\nRequirements:\n• Chrome or Edge browser\n• Page must be served over HTTPS or localhost');
+            alert(this._bluetoothUnavailableMessage());
             return;
         }
         try {

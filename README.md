@@ -56,6 +56,8 @@ Web application for real-time monitoring of mesh traffic from a MeshCore **compa
 ## Requirements
 
 - **Bluetooth** needs a Chromium browser (Chrome, Edge, or Opera) — Web Bluetooth isn't available in Firefox or Safari
+  - **iPhone / iPad:** regular browsers there don't support it, including Chrome and Edge, which use Safari's engine
+  - **Linux:** it is off by default in Chrome — set `chrome://flags/#enable-web-bluetooth` to Enabled and restart the browser
 - **USB serial** works in those Chromium browsers and, since **Firefox 151** (desktop, 2026), in Firefox too — both ship the Web Serial API
 - Page must be served over **HTTPS or localhost**
 

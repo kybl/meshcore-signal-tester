@@ -723,6 +723,37 @@ console.log('\nMeshCore Signal Tester — 1.3.2 fix checks\n');
     await ctx.close();
 }
 
+// ---- Connect Bluetooth without the API: advice that works on each platform -----
+// (Headless Chromium on Linux has no navigator.bluetooth by default, so only
+// the platform the page sees needs faking.)
+{
+    const MAC = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15';
+    const LINUX = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36';
+    const cases = [
+        ['iPhone, Chrome', { ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/140.0.0.0 Mobile/15E148 Safari/604.1', touch: 5 }, /On iPhone and iPad/],
+        ['iPad, Safari claiming to be a Mac', { ua: MAC, touch: 5 }, /On iPhone and iPad/],
+        ['Mac, Safari', { ua: MAC, touch: 0 }, /Chrome or Edge browser/],
+        ['Linux, Chrome', { ua: LINUX, touch: 0 }, /chrome:\/\/flags\/#enable-web-bluetooth/],
+        ['Linux without HTTPS', { ua: LINUX, touch: 0, insecure: true }, /served over HTTPS/],
+        ['Android, Firefox', { ua: 'Mozilla/5.0 (Android 15; Mobile; rv:140.0) Gecko/140.0 Firefox/140.0', touch: 5 }, /Chrome or Edge browser/],
+        ['Windows, Firefox', { ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0', touch: 0 }, /Chrome or Edge browser/],
+    ];
+    for (const [name, env, want] of cases) {
+        const ctx = await browser.newContext({ userAgent: env.ua });
+        await ctx.addInitScript(({ touch, insecure }) => {
+            Object.defineProperty(Navigator.prototype, 'maxTouchPoints', { get: () => touch, configurable: true });
+            if (insecure) Object.defineProperty(window, 'isSecureContext', { get: () => false, configurable: true });
+        }, env);
+        const { page, errors, dialogs } = await openPage(ctx, base);
+        await page.click('#connectBtn');
+        await page.waitForTimeout(300);
+        const all = [/On iPhone and iPad/, /chrome:\/\/flags/, /Chrome or Edge browser/];
+        const hits = all.filter(re => re.test(dialogs[0] ?? '')).length;
+        check(`no Web Bluetooth — ${name}`, dialogs.length === 1 && want.test(dialogs[0]) && hits === 1 && !errors.length, JSON.stringify({ dialogs, errors }));
+        await ctx.close();
+    }
+}
+
 await browser.close(); srv.close();
 console.log(`\n${failures ? 'FAIL' : 'PASS'} — ${failures} failing check(s)`);
 process.exit(failures ? 1 : 0);
