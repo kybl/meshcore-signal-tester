@@ -148,11 +148,10 @@ test('no question about the GPS when it does not matter, none at all while busy'
     assert.deepEqual(r.asked(), []);
 });
 
-test('two questions never go out together', () => {
+test('an unanswered question about the GPS is repeated after 10 s, the position asked for meanwhile', () => {
     const r = rig();
     r.dp.ask();
     assert.deepEqual(r.asked(), ['gps']);
-    // Unanswered: the position is still asked for every second, the GPS again after 10 s.
     const log = [];
     for (let i = 1; i <= 11; i++) { r.t += 1000; r.dp.ask(); const q = r.asked(); assert.equal(q.length, 1); log.push(q[0]); }
     assert.equal(log.indexOf('gps'), 10);
@@ -172,34 +171,47 @@ test('the age of the fix goes on growing between replies', () => {
     assert.equal(r.dp.gps().ageS, 28);
 });
 
-test('one "Unknown command" may be a garbled question, two mean older firmware', () => {
+test('older firmware is asked again only once a minute', () => {
     const r = rig();
     r.dp.gotGps('Unknown command');
-    assert.equal(r.dp.gps(), null);
-    r.t += 1000; r.asked(); r.dp.ask();
-    assert.deepEqual(r.asked(), ['gps'], 'asked again right away');
-    r.dp.gotGps('Unknown command');
     assert.deepEqual(r.dp.gps(), { state: 'unsupported' });
-    // From now on only once a minute, in case it was a coincidence after all.
     r.asked();
     let after = null;
     for (let i = 1; i <= 70 && after == null; i++) { r.t += 1000; r.dp.ask(); if (r.asked()[0] === 'gps') after = i; }
     assert.equal(after, 60);
-    r.dp.gotGps(OK7);
-    assert.equal(r.dp.gps().state, 'on');
 });
 
-test('a garbled question does not wipe what was known', () => {
-    const r = rig();
-    r.dp.gotGps(OK7);
-    r.t += 5000;
-    r.dp.gotGps('Unknown command');
-    assert.deepEqual(r.dp.gps(), { state: 'on', ageS: 6, sats: 7 });
-    // In the background all of the app's timers go off together, so the
-    // question may get garbled every time. It is no older firmware for that.
-    r.asked();
-    for (let i = 0; i < 5; i++) { r.t += 1000; r.dp.ask(); assert.deepEqual(r.asked(), ['gps'], 'asked again right away'); r.dp.gotGps('Unknown command'); r.asked(); }
-    assert.deepEqual(r.dp.gps(), { state: 'on', ageS: 11, sats: 7 });
+test('signal lost and found: the new fix counts only with a position from after it', () => {
+    const r = rig(), stale = () => isGpsStale(r.dp.gps());
+    r.dp.gotGps('> on, active, 5 sats 4m ago, continuous'); r.position('tunnel');
+    r.t += 1000; r.asked();
+    r.dp.gotGps('> on, active, 8 sats 0s ago, continuous');
+    assert.deepEqual(r.asked(), ['pos']);
+    assert.ok(stale(), 'the position we have is from before');
+    r.t += 100; r.position('tunnel');
+    assert.ok(stale(), 'the radio may not have updated the one it reports');
+    r.t += 800; r.dp.gotGps('> on, active, 8 sats 0s ago, continuous');
+    r.t += 100; r.position('road');
+    assert.ok(stale(), 'not a full second yet');
+    r.t += 100; r.position('road');
+    assert.deepEqual(r.dp.gps(), { state: 'on', ageS: 0, sats: 8 });
+
+    // The first fix after the GPS was turned on, some seconds old by now: the
+    // position the radio reports is the new one already.
+    r.dp.gotGps('> on, waiting, no fix, periodic (300s)');
+    assert.ok(stale());
+    r.dp.gotGps('> on, waiting, 6 sats 4s ago, periodic (300s)');
+    assert.ok(stale());
+    r.t += 100; r.position('road');
+    assert.ok(!stale());
+
+    // Found, and lost again before a position came: the next one counts from its own time.
+    r.dp.gotGps('> on, active, no fix, continuous');
+    r.dp.gotGps('> on, active, 4 sats 0s ago, continuous');
+    r.t += 40_000; r.dp.gotGps('> on, active, 4 sats 40s ago, continuous');
+    r.t += 1000; r.dp.gotGps('> on, active, 4 sats 0s ago, continuous');
+    r.t += 100; r.position('tunnel');
+    assert.ok(stale());
 });
 
 test('a position is as old as its reading, whatever the GPS says meanwhile', () => {
@@ -293,13 +305,14 @@ test('a frame that fails does not take the others with it', () => {
 
 test('a new connection starts from scratch', () => {
     const r = rig();
-    r.dp.gotGps('Unknown command'); r.dp.gotGps('Unknown command');
+    r.dp.gotGps('> on, active, no fix, continuous');
+    r.dp.gotGps(OK7);
     r.t += 60_000; r.packet('A'); r.asked();
     r.dp.release(); r.dp.reset();
     assert.deepEqual(r.got.map(g => g[0]), ['A']);
     assert.equal(r.dp.gps(), null);
+    r.position('P1');
+    assert.equal(r.dp.gps(), null, 'nothing is left of the old connection');
     r.dp.ask();
     assert.deepEqual(r.asked(), ['gps']);
-    r.dp.gotGps('Unknown command');
-    assert.equal(r.dp.gps(), null, 'the count of unknown replies starts over too');
 });

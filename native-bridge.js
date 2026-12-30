@@ -210,16 +210,19 @@
         return ch;
     }
 
-    function makeService(devId, svcUuid, charUuids) {
+    // chars: characteristic uuid -> its properties, as Android gives them
+    // (a bit mask, BluetoothGattCharacteristic.PROPERTY_…).
+    function makeService(devId, svcUuid, chars) {
         var svc = {
             uuid: svcUuid,
             getCharacteristic: function (uuid) {
                 var cu = norm(uuid);
-                if (charUuids.indexOf(cu) < 0) {
+                if (!(cu in chars)) {
                     return Promise.reject(nameErr('NotFoundError', 'Characteristic ' + cu + ' not found'));
                 }
                 var ch = getChar(devId, svcUuid, cu);
                 ch.service = svc;
+                ch.properties = { write: !!(chars[cu] & 0x08), writeWithoutResponse: !!(chars[cu] & 0x04) };
                 return Promise.resolve(ch);
             }
         };
@@ -262,7 +265,8 @@
                     device._services = {};
                     var map = (r && r.services) || {};
                     Object.keys(map).forEach(function (su) {
-                        device._services[norm(su)] = (map[su] || []).map(norm);
+                        var chars = device._services[norm(su)] = {};
+                        Object.keys(map[su]).forEach(function (cu) { chars[norm(cu)] = map[su][cu]; });
                     });
                     return server;
                 });
@@ -312,7 +316,9 @@
 
     // ---- navigator.bluetooth polyfill -----------------------------------
 
-    navigator.bluetooth = {
+    // Defined, not assigned (as below for serial): should a WebView ever bring a
+    // navigator.bluetooth of its own, an assignment would throw.
+    Object.defineProperty(navigator, 'bluetooth', { configurable: true, enumerable: true, value: {
         getAvailability: function () { return Promise.resolve(true); },
         requestDevice: function (options) {
             return call(function (id) {
@@ -328,7 +334,7 @@
                 return (list || []).map(makeDevice);
             });
         }
-    };
+    } });
 
     // ---- navigator.serial polyfill (USB) --------------------------------
     // Minimal Web Serial shim backed by native USB host serial. Only the

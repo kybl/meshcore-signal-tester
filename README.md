@@ -108,7 +108,7 @@ Each BLE notification (and each write) carries exactly one complete frame — no
 
 The app subscribes to the notify characteristic when it connects and doesn't unsubscribe when it disconnects. An nRF52 radio saves every change of the subscription to its flash; if it is saving its contacts at that moment, firmware up to v1.19.0 can lose its settings. A subscription that stays on causes no such write.
 
-Frames are written without response. If a newly connected radio stays silent for 5 s, the app switches to writes *with* response for that connection and greets it again (`CMD_APP_START`), every 5 s until it answers. An ESP32 that isn't paired yet drops writes without response silently; it refuses only the other kind, and that is what makes the system ask for the PIN. A Pico W accepts nothing but writes with response.
+Frames are written without response if the radio offers that (nRF52), otherwise *with* response (ESP32, Pico W) — one at a time, as some browsers refuse a write while another one is under way. An ESP32 that isn't paired yet refuses a write with response, and that is what makes the system ask for the PIN; the other kind it would drop silently. The connection counts once the radio has answered `CMD_APP_START`. Until then the app repeats it every 5 s, always with response from the second time on.
 
 ### USB — Web Serial
 
@@ -130,7 +130,11 @@ A companion running the WiFi firmware listens on a TCP port and speaks the **exa
 
 On connect the app sends `CMD_APP_START` (opcode `0x01`) to enable push notifications. The device then sends LoRa RX events (opcodes `0x84`, `0x88`, `0x8e`) carrying SNR, RSSI, and a raw LoRa payload, plus battery voltage events (opcode `0x0c`). Once the contact list has been read, `CMD_DEVICE_QUERY` (`0x16`) asks for the firmware's protocol version, which decides what the Radio tools offer.
 
-While packets take their position from the radio, the app repeats `CMD_APP_START` about once a second: the reply, `SELF_INFO` (`0x05`), carries the position. It says nothing about the age of the position, so with protocol v14+ the app also runs the CLI command `gps` every 5 s; since firmware v1.19.0 its reply tells how old the GPS fix is and from how many satellites. (The command is sent as `st|gps`. The firmware repeats that prefix in the reply, so it can't be confused with the reply to a console command.) With the screen off, Android slows down and finally stops the timers of a web page, so a packet that finds the last reading more than 3 s old asks for a new one itself and waits for it — normally 2 s at most, but until the next packet when the timers have stopped and the radio doesn't answer.
+While packets take their position from the radio, the app repeats `CMD_APP_START` about once a second: the reply, `SELF_INFO` (`0x05`), carries the position. It says nothing about the age of the position, so with protocol v14+ the app also runs the CLI command `gps` every 5 s; since firmware v1.19.0 its reply tells how old the GPS fix is and from how many satellites. (The command is sent as `st|gps`. The firmware repeats that prefix in the reply, so it can't be confused with the reply to a console command.)
+
+The radio updates the position it reports once a second. So when its GPS finds the signal again, the position counts only once the app has read it more than a second after the new fix. Another app can make that interval longer (custom variable `gps_interval`), which this app can't see. Restarting the radio resets it with firmware v1.19.0; older versions keep it.
+
+With the screen off, Android slows down and finally stops the timers of a web page, so a packet that finds the last reading more than 3 s old asks for a new one itself and waits for it — normally 2 s at most, but until the next packet when the timers have stopped and the radio doesn't answer.
 
 Radio tools use `CMD_SET_RADIO_TX_POWER` (`0x0c` → OK/ERR; the current and maximum power come from `SELF_INFO`), `CMD_SEND_TRACE_PATH` (`0x24` → `RESP_CODE_SENT`, then `PUSH_CODE_TRACE_DATA` `0x89`, whose flags give the path hash size), `CMD_RUN_CLI_COMMAND` (`0x42` → `RESP_CODE_CLI_REPLY` `0x1d`, protocol v14+; also used for the RX gain switches) and `CMD_REBOOT` (`0x13` + `"reboot"`). These run one at a time; the battery, noise-floor and position polls pause while a reply is awaited.
 

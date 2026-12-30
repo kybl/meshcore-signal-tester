@@ -2,7 +2,9 @@
 // of Chromium, and an emulated device behind it (the DevTools domain
 // BluetoothEmulation). Checks what the app sends to the radio while connecting
 // and disconnecting, what its device picker offers, and what it makes of the
-// position and the GPS state a radio reports. Run: node ble-check.mjs
+// position and the GPS state a radio reports. The Android app, whose page has
+// native code instead of Web Bluetooth, gets a check of its own.
+// Run: node ble-check.mjs
 //
 // Two limits of the emulation: it needs the *headless shell* (full Chromium
 // crashes once a device is picked), and it can't send notifications — so we
@@ -62,17 +64,28 @@ class Radio {
         this.fw = 'v1.19.0';
         this.lat = 50.1; this.lon = 14.4;
         this.gps = '> on, active, 7 sats 3s ago, continuous';   // reply to "gps"
+        this.contacts = 0;          // how many contacts it has
         this.ignore = 0;            // how many frames from the app to leave without a reply…
         this.deafTo = null;         // …or which: (frame) => boolean
-        this.delays = [];           // how long the next replies take (ms); then 15 each
+        this.delay = null;          // how long a reply takes: (frame) => ms, or nothing for the usual 15
+        this.writeMs = 30;          // how long a write to it takes
+        this.subscribeMs = 0;       // how long the first subscription takes
         this.failSubscribe = 0;     // how many subscriptions to refuse (as an nRF52 not paired yet does)
+        this.ackOnly = false;       // offers only writes with response (ESP32, Pico W)
+        this.dropsUnacked = false;  // ignores the other kind (Pico W)
         this.pin = 0;               // an ESP32 not paired yet: how long the user takes to enter the PIN (ms)
-        this.ackOnly = false;       // a Pico W: takes only writes with response
         this.linkUp = null;         // a promise the connection waits for
         Object.assign(this, opts);
-        this.log = [];              // { t, op: 'subscribe' | 'unsubscribe' | 'write', data }
+        this.log = [];              // { t, op: 'subscribe' | 'unsubscribe' | 'write', data, ack }
         this.subscribed = false;    // survives the connection, as on a paired radio
         this.stored = 0;            // changes of `subscribed`: each is a write to an nRF52's settings
+    }
+    // The reply to a frame from the app, sent by way of `send`.
+    async answer(data, send) {
+        for (const frame of this.replies(data)) {
+            await sleep(this.delay?.(data) ?? 15);
+            if (this.subscribed) await send(frame);
+        }
     }
     count(op, first) { return this.log.filter(e => e.op === op && (first == null || e.data[0] === first)).length; }
     commands() { return this.log.filter(e => e.op === 'write' && e.data[0] === 66).map(e => Buffer.from(e.data.subarray(1)).toString()); }
@@ -81,10 +94,12 @@ class Radio {
     replies(data) {
         if (this.ignore > 0) { this.ignore--; return []; }
         if (this.deafTo?.(data)) return [];
+        // As in the firmware, the greeting breaks off a contact list under way.
+        if (data[0] === 1) this.listing = null;
         switch (data[0]) {
             case 1: return [[5, 1, 22, 22, ...Array(32).fill(7), ...le32(this.lat * 1e6), ...le32(this.lon * 1e6), 0, 0, 0, 0,
                              ...le32(869618), ...le32(62500), 8, 8, ...text(this.name)]];
-            case 4: return [[2, ...le32(0)], [4, ...le32(1)]];
+            case 4: return this.contactList();
             case 20: return [[12, 0x74, 0x0e, 0, 0, 0, 0, 0, 0, 0, 0]];
             case 22: {
                 const f = new Uint8Array(80);
@@ -100,10 +115,195 @@ class Radio {
             default: return [[1, 1]];
         }
     }
+    *contactList() {
+        const me = this.listing = {};
+        yield [2, ...le32(this.contacts)];
+        for (let i = 0; i < this.contacts; i++) {
+            if (this.listing !== me) return;
+            yield [3, ...Array(31).fill(9), i, 2, 0, 0, ...Array(64).fill(0), ...text(`node${i}`.padEnd(32, '\0')), ...le32(100), ...le32(50e6), ...le32(14e6), ...le32(1)];
+        }
+        if (this.listing === me) yield [4, ...le32(1)];
+    }
+}
+
+// ---- what is between the page and the radio ------------------------------------
+// Each returns { send(frame), choose(address), offered(), drop() }.
+
+// Chromium's Web Bluetooth, with an emulated device behind it.
+async function webBluetooth({ browser, ctx, page, radio, nearby }) {
+    const bt = await browser.newBrowserCDPSession();
+    const ble = (method, params) => bt.send('BluetoothEmulation.' + method, params);
+    await ble('enable', { state: 'powered-on', leSupported: true });
+    const inRange = (address, name, knownServiceUuids) => ble('simulatePreconnectedPeripheral', { address, name, knownServiceUuids, manufacturerData: [] });
+
+    let serviceId = null, chars = {};
+    const send = frame => page.evaluate(bytes => {
+        const ch = window.__receiver;
+        if (!ch?.service.device.gatt.connected) return;
+        Object.defineProperty(ch, 'value', { configurable: true, value: new DataView(new Uint8Array(bytes).buffer) });
+        ch.dispatchEvent(new Event('characteristicvaluechanged'));
+    }, frame).catch(() => {});
+    bt.on('BluetoothEmulation.gattOperationReceived', async e => {
+        if (e.type === 'connection') await radio.linkUp;
+        if (e.type === 'discovery' && !serviceId) {
+            ({ serviceId } = await ble('addService', { address: e.address, serviceUuid: NUS }));
+            const add = async (characteristicUuid, properties) => (await ble('addCharacteristic', { serviceId, characteristicUuid, properties })).characteristicId;
+            const rx = await add(RX, { write: true, writeWithoutResponse: !radio.ackOnly }), tx = await add(TX, { notify: true });
+            await ble('addDescriptor', { characteristicId: tx, descriptorUuid: '00002902-0000-1000-8000-00805f9b34fb' });
+            chars = { [rx]: RX, [tx]: TX };
+        }
+        await ble('simulateGATTOperationResponse', { address: e.address, type: e.type, code: 0 }).catch(() => {});
+    });
+    bt.on('BluetoothEmulation.characteristicOperationReceived', async e => {
+        const op = e.type.split('-')[0], data = Buffer.from(e.data ?? '', 'base64'), ack = e.writeType !== 'write-without-response';
+        radio.log.push({ t: Date.now(), op, data, ack });
+        if (op === 'subscribe' && radio.subscribeMs) { const ms = radio.subscribeMs; radio.subscribeMs = 0; await sleep(ms); }
+        const refused = op === 'subscribe' && radio.failSubscribe > 0;
+        if (refused) radio.failSubscribe--;
+        else if (op !== 'write') {
+            radio.subscribe(op === 'subscribe');
+            await page.evaluate(on => { window.__receiver = on ? window.__subscribing[0] : null; }, op === 'subscribe').catch(() => {});
+        }
+        // An unpaired ESP32 silently drops a write without response. One
+        // with response it refuses, so the system asks for the PIN and then
+        // writes again; the page sees none of that but the time it takes.
+        const dropped = op === 'write' && !ack && (radio.pin > 0 || radio.dropsUnacked);
+        if (op === 'write' && ack) { await sleep(radio.pin || radio.writeMs); radio.pin = 0; }
+        await ble('simulateCharacteristicOperationResponse', { characteristicId: e.characteristicId, type: e.type, code: refused ? 5 : 0 }).catch(() => {});
+        if (op === 'write' && !dropped) await radio.answer(data, send);
+    });
+
+    // The picker: it reports the devices it offers (by address), over and
+    // over. Choosing twice crashes the browser.
+    let wanted = null, offered = [];
+    const pc = await ctx.newCDPSession(page);
+    await pc.send('DeviceAccess.enable');
+    pc.on('DeviceAccess.deviceRequestPrompted', async e => {
+        offered = e.devices.map(d => d.id);
+        if (!wanted || !offered.includes(wanted)) return;
+        const deviceId = wanted;
+        wanted = null;
+        await pc.send('DeviceAccess.selectPrompt', { id: e.id, deviceId }).catch(() => {});
+    });
+
+    await ctx.addInitScript(writeMs => {
+        const proto = window.BluetoothRemoteGATTCharacteristic?.prototype;
+        if (!proto) return;
+        // Chrome gives a radio's frames to the object whose
+        // startNotifications() made the subscription, and to no other. When
+        // the subscription outlives the connection (Linux, a paired radio),
+        // that object keeps getting them.
+        const start = proto.startNotifications;
+        window.__subscribing = [];
+        proto.startNotifications = async function () {
+            window.__subscribing.push(this);
+            try { return await start.call(this); }
+            finally { window.__subscribing.splice(window.__subscribing.indexOf(this), 1); }
+        };
+        // On Windows and Android it refuses a write while another one is
+        // under way. (The emulation is done at once with a write without
+        // response, so we make it take its time.)
+        window.__writing = false;
+        window.__overlaps = [];
+        window.__refuse = null;      // (frame) => boolean, to refuse one on purpose
+        for (const name of ['writeValueWithoutResponse', 'writeValueWithResponse']) {
+            const write = proto[name];
+            proto[name] = async function (data) {
+                if (window.__writing) window.__overlaps.push(data[0]);
+                if (window.__writing || window.__refuse?.(data)) throw new DOMException('GATT operation already in progress.', 'NetworkError');
+                window.__writing = true;
+                try {
+                    if (name === 'writeValueWithoutResponse') await new Promise(r => setTimeout(r, writeMs));
+                    return await write.call(this, data);
+                } finally { window.__writing = false; }
+            };
+        }
+    }, radio.writeMs);
+
+    // Records whether the page closes the connection itself as it goes away.
+    await ctx.addInitScript(() => {
+        const proto = window.BluetoothRemoteGATTServer?.prototype, was = proto?.disconnect;
+        if (!was) return;
+        let leaving = false;
+        addEventListener('pagehide', () => { leaving = true; }, { capture: true });
+        proto.disconnect = function () { if (leaving) sessionStorage.setItem('closedOnLeave', '1'); return was.call(this); };
+    });
+
+    await inRange(radio.address, radio.name, [NUS]);
+    for (const d of nearby) await inRange(d.address, d.name, d.uuids);
+    return {
+        send,
+        choose(address) { offered = []; wanted = address; },
+        offered: () => nearby.filter(d => offered.includes(d.address)).map(d => d.name),
+        // The browser forgets the device's services with the link. (The
+        // emulation then also stops offering the device.)
+        async drop() {
+            serviceId = null;
+            await page.evaluate(() => { window.__receiver = null; });
+            await ble('simulateGATTDisconnection', { address: radio.address });
+            await inRange(radio.address, radio.name, [NUS]);
+        },
+    };
+}
+
+// The Android app: the page's navigator.bluetooth is our native-bridge.js. This
+// stands in for what is behind it, BleManager.kt. (The browser's own Web
+// Bluetooth, which Android's WebView lacks, must not get in the way.)
+async function androidApp({ page, radio }) {
+    const js = (name, ...args) => page.evaluate(([name, args]) => window[name](...args), [name, args]).catch(() => {});
+    const done = (id, data = null) => js('__mcBleResolve', id, true, data && JSON.stringify(data));
+    let link = null, listening = false, queue = Promise.resolve();
+    const send = async frame => { if (listening) await js('__mcBleNotify', radio.address, NUS, TX, Buffer.from(frame).toString('base64')); };
+    // One operation at a time. Those still waiting when the link ends fail.
+    const operation = (id, run) => {
+        const on = link;
+        queue = queue.then(async () => {
+            if (on && on === link) { await run(); await done(id); }
+            else await js('__mcBleResolve', id, false, '{"name":"NetworkError","message":"disconnected"}');
+        });
+    };
+    const end = async () => { link = null; listening = false; await js('__mcBleDisconnected', radio.address); };
+    const native = {
+        requestDevice: id => done(id, { id: radio.address, name: radio.name }),
+        getDevices: id => done(id, []),
+        async connect(id) {
+            link = {};
+            await page.evaluate(() => { window.__linked = true; });
+            // Android's PROPERTY_ constants: READ 2, WRITE_NO_RESPONSE 4, WRITE 8, NOTIFY 16
+            await done(id, { services: { [NUS]: radio.ackOnly ? { [RX]: 8, [TX]: 18 } : { [RX]: 12, [TX]: 16 } } });
+        },
+        disconnect: end,
+        startNotifications: id => operation(id, () => {
+            radio.log.push({ t: Date.now(), op: 'subscribe', data: Buffer.alloc(0) });
+            radio.subscribe(true);
+            listening = true;
+        }),
+        stopNotifications: id => operation(id, () => { listening = false; }),   // (the radio isn't told)
+        write: (id, device, service, characteristic, b64, ack) => operation(id, async () => {
+            const data = Buffer.from(b64, 'base64');
+            radio.log.push({ t: Date.now(), op: 'write', data, ack });
+            await sleep(radio.writeMs);
+            if (ack || !radio.dropsUnacked) radio.answer(data, send);
+        }),
+    };
+    await page.exposeFunction('__native', (name, ...args) => native[name]?.(...args));
+    await page.addInitScript(names => {
+        window.AndroidBle = { isConnected: () => !!window.__linked, bondState: () => 12 };
+        for (const name of names) window.AndroidBle[name] = (...args) => {
+            if (name === 'disconnect') window.__linked = false;
+            window.__native(name, ...args);
+        };
+    }, Object.keys(native));
+    return {
+        send,
+        choose() {},   // the native side has a picker of its own
+        offered: () => [],
+        async drop() { await page.evaluate(() => { window.__linked = false; }); await end(); },
+    };
 }
 
 // One browser with the app in it, and a radio in range.
-async function world(radio, fn, { source = null, nearby = [] } = {}) {
+async function world(radio, fn, { source = null, nearby = [], android = false } = {}) {
     const browser = await chromium.launch({
         executablePath: SHELL,
         args: ['--no-sandbox', '--enable-features=WebBluetooth', '--enable-blink-features=WebBluetooth'],
@@ -111,117 +311,16 @@ async function world(radio, fn, { source = null, nearby = [] } = {}) {
     try {
         const ctx = await browser.newContext();
         const page = await ctx.newPage();
-        const bt = await browser.newBrowserCDPSession();
-        const ble = (method, params) => bt.send('BluetoothEmulation.' + method, params);
-        await ble('enable', { state: 'powered-on', leSupported: true });
-        const inRange = (address, name, knownServiceUuids) => ble('simulatePreconnectedPeripheral', { address, name, knownServiceUuids, manufacturerData: [] });
-
-        let serviceId = null, chars = {};
-        const send = frame => page.evaluate(bytes => {
-            const ch = window.__receiver;
-            if (!ch?.service.device.gatt.connected) return;
-            Object.defineProperty(ch, 'value', { configurable: true, value: new DataView(new Uint8Array(bytes).buffer) });
-            ch.dispatchEvent(new Event('characteristicvaluechanged'));
-        }, frame).catch(() => {});
-        bt.on('BluetoothEmulation.gattOperationReceived', async e => {
-            if (e.type === 'connection') await radio.linkUp;
-            if (e.type === 'discovery' && !serviceId) {
-                ({ serviceId } = await ble('addService', { address: e.address, serviceUuid: NUS }));
-                const add = async (characteristicUuid, properties) => (await ble('addCharacteristic', { serviceId, characteristicUuid, properties })).characteristicId;
-                const rx = await add(RX, { write: true, writeWithoutResponse: true }), tx = await add(TX, { notify: true });
-                await ble('addDescriptor', { characteristicId: tx, descriptorUuid: '00002902-0000-1000-8000-00805f9b34fb' });
-                chars = { [rx]: RX, [tx]: TX };
-            }
-            await ble('simulateGATTOperationResponse', { address: e.address, type: e.type, code: 0 }).catch(() => {});
-        });
-        bt.on('BluetoothEmulation.characteristicOperationReceived', async e => {
-            const op = e.type.split('-')[0], data = Buffer.from(e.data ?? '', 'base64');
-            radio.log.push({ t: Date.now(), op, data });
-            const refused = op === 'subscribe' && radio.failSubscribe > 0;
-            if (refused) radio.failSubscribe--;
-            else if (op !== 'write') {
-                radio.subscribe(op === 'subscribe');
-                await page.evaluate(on => { window.__receiver = on ? window.__subscribing[0] : null; }, op === 'subscribe').catch(() => {});
-            }
-            else await sleep(10);
-            // An unpaired ESP32 silently drops a write without response. One
-            // with response it refuses, so the system asks for the PIN and then
-            // writes again; the page sees none of that but the time it takes.
-            const ack = e.writeType !== 'write-without-response';
-            const dropped = op === 'write' && !ack && (radio.pin > 0 || radio.ackOnly);
-            if (op === 'write' && ack && radio.pin > 0) { await sleep(radio.pin); radio.pin = 0; }
-            await ble('simulateCharacteristicOperationResponse', { characteristicId: e.characteristicId, type: e.type, code: refused ? 5 : 0 }).catch(() => {});
-            if (op !== 'write' || dropped) return;
-            for (const frame of radio.replies(data)) {
-                await sleep(radio.delays.shift() ?? 15);
-                if (radio.subscribed) await send(frame);
-            }
-        });
-
         const dialogs = [], errors = [];
         page.on('dialog', d => { dialogs.push(d.message()); d.accept().catch(() => {}); });
         page.on('pageerror', e => errors.push(e.message));
-
-        // The picker: it reports the devices it offers (by address), over and
-        // over. Choosing twice crashes the browser.
-        let wanted = null, offered = [];
-        const pc = await ctx.newCDPSession(page);
-        await pc.send('DeviceAccess.enable');
-        pc.on('DeviceAccess.deviceRequestPrompted', async e => {
-            offered = e.devices.map(d => d.id);
-            if (!wanted || !offered.includes(wanted)) return;
-            const deviceId = wanted;
-            wanted = null;
-            await pc.send('DeviceAccess.selectPrompt', { id: e.id, deviceId }).catch(() => {});
-        });
-
-        await ctx.addInitScript(() => {
-            const proto = window.BluetoothRemoteGATTCharacteristic?.prototype;
-            if (!proto) return;
-            // Chrome gives a radio's frames to the object whose
-            // startNotifications() made the subscription, and to no other. When
-            // the subscription outlives the connection (Linux, a paired radio),
-            // that object keeps getting them.
-            const start = proto.startNotifications;
-            window.__subscribing = [];
-            proto.startNotifications = async function () {
-                window.__subscribing.push(this);
-                try { return await start.call(this); }
-                finally { window.__subscribing.splice(window.__subscribing.indexOf(this), 1); }
-            };
-            // On Windows and Android it refuses a write while another one is
-            // under way. (Elsewhere it doesn't, but an nRF52 radio takes two
-            // frames arriving together for one.)
-            let writing = false;
-            window.__refused = [];
-            window.__refuse = null;      // (frame) => boolean, to refuse one on purpose
-            for (const name of ['writeValueWithoutResponse', 'writeValueWithResponse']) {
-                const write = proto[name];
-                proto[name] = async function (data) {
-                    if (writing || window.__refuse?.(data)) {
-                        window.__refused.push(data[0]);
-                        throw new DOMException('GATT operation already in progress.', 'NetworkError');
-                    }
-                    writing = true;
-                    try { return await write.call(this, data); }
-                    finally { writing = false; }
-                };
-            }
-        });
-
-        // Records whether the page closes the connection itself as it goes away.
-        await ctx.addInitScript(() => {
-            const proto = window.BluetoothRemoteGATTServer?.prototype, was = proto?.disconnect;
-            if (!was) return;
-            let leaving = false;
-            addEventListener('pagehide', () => { leaving = true; }, { capture: true });
-            proto.disconnect = function () { if (leaving) sessionStorage.setItem('closedOnLeave', '1'); return was.call(this); };
-        });
+        const air = await (android ? androidApp : webBluetooth)({ browser, ctx, page, radio, nearby });
         if (source) await ctx.addInitScript(s => localStorage.setItem('locSource', s), source);
 
         const w = {
-            page, radio, send, dialogs, errors, ble,
-            offered: () => nearby.filter(d => offered.includes(d.address)).map(d => d.name),
+            page, radio, dialogs, errors,
+            offered: air.offered,
+            drop: air.drop,
             async open() {
                 await page.goto(base, { waitUntil: 'load' });
                 await w.ready();
@@ -237,7 +336,7 @@ async function world(radio, fn, { source = null, nearby = [] } = {}) {
                     };
                 });
             },
-            pick(address = radio.address) { offered = []; wanted = address; return page.click('#connectBtn', { timeout: 3000 }); },
+            pick(address = radio.address) { air.choose(address); return page.click('#connectBtn', { timeout: 3000 }); },
             status: () => page.textContent('#statusText'),
             connected: (timeout = 4000) => page.waitForFunction(() => /^Connected \(/.test(document.getElementById('statusText').textContent), null, { timeout }).then(() => true, () => false),
             unanswered: (timeout = 8000) => page.waitForFunction(() => document.getElementById('statusText').textContent === 'Connected, no answer yet', null, { timeout }).then(() => true, () => false),
@@ -248,20 +347,13 @@ async function world(radio, fn, { source = null, nearby = [] } = {}) {
                 await page.click(await page.isVisible('#disconnectBtn') ? '#disconnectBtn' : '#connectBtn', { timeout: 3000 });
                 return w.disconnected();
             },
-            // The link drops, and the browser forgets the device's services with
-            // it. (The emulation then also stops offering the device.)
-            async drop() {
-                serviceId = null;
-                await page.evaluate(() => { window.__receiver = null; });
-                await ble('simulateGATTDisconnection', { address: radio.address });
-                await inRange(radio.address, radio.name, [NUS]);
-            },
             // The firmware is known, i.e. everything asked after connecting has been answered.
             settled: () => page.waitForFunction(() => window.__mcApp._fwVer != null, null, { timeout: 4000 }).then(() => sleep(900)),
             // The contact list has been read to its end.
             contacts: (timeout = 4000) => page.waitForFunction(() => window.__mcApp._contactsSynced && !window.__mcApp._contactsFetchActive
                 && document.getElementById('contactsLoadingMsg')?.style.display === 'none', null, { timeout }).then(() => true, () => false),
-            refused: () => page.evaluate(() => window.__refused.join()),
+            // How many packets the app has taken in so far.
+            got: () => page.evaluate(() => window.__got.length),
             saved: () => page.evaluate(() => JSON.parse(localStorage.getItem('devices') ?? '[]').map(d => d.name).join()),
             note: () => page.evaluate(() => {
                 const el = document.getElementById('locSourceWarn');
@@ -272,33 +364,68 @@ async function world(radio, fn, { source = null, nearby = [] } = {}) {
                 return !el.classList.contains('hidden') && el.querySelector('.loc-source-text').textContent === s;
             }, t, { timeout }).then(() => true, () => false),
             // The radio hears a packet (a group message via one repeater).
+            async hears() {
+                const seq = (w.seq = (w.seq ?? 0) + 1), sent = Date.now();
+                await air.send([0x88, 20, 170, 0x15, 1, 0xab, 0x11, 0x22, 0x33, seq, ...Array(15).fill(seq)]);
+                return sent;
+            },
+            // The same, and what the app makes of it (null: nothing in time).
             async packet(timeout = 3500) {
-                const n = await page.evaluate(() => window.__got.length);
-                const seq = (w.seq = (w.seq ?? 0) + 1);
-                const sent = Date.now();
-                await send([0x88, 20, 170, 0x15, 1, 0xab, 0x11, 0x22, 0x33, seq, ...Array(15).fill(seq)]);
+                const n = await w.got();
+                const sent = await w.hears();
                 await page.waitForFunction(k => window.__got.length > k, n, { timeout }).catch(() => {});
                 const got = await page.evaluate(k => window.__got[k] ?? null, n);
                 return got && { ...got, waited: got.now - sent, off: got.at == null ? null : Math.abs(got.at - sent) };
             },
         };
-        await inRange(radio.address, radio.name, [NUS]);
-        for (const d of nearby) await inRange(d.address, d.name, d.uuids);
         await w.open();
-        return await fn(w);
+        await fn(w);
+        const overlaps = await page.evaluate(() => window.__overlaps?.join() ?? '').catch(() => '');
+        if (overlaps) throw new Error(`a write while another one was under way: command ${overlaps}`);
     } finally {
         await Promise.race([browser.close().catch(() => {}), sleep(3000)]);   // (a crashed browser never closes)
     }
 }
 
 // ---- the scenarios -----------------------------------------------------------
+
+// Connects three times, with one packet each time. Returns what went wrong.
+async function threeTimes(w, between = () => {}) {
+    const wrong = [];
+    for (let i = 1; i <= 3; i++) {
+        if (!await w.connect()) wrong.push(`${i}: not connected`);
+        await w.packet();
+        if (await w.got() !== i) wrong.push(`${i}: ${await w.got()} packets counted`);
+        if (!await w.disconnect()) wrong.push(`${i}: not disconnected`);
+        await between();
+    }
+    return wrong.join(', ');
+}
+
+// The link drops while commands are waiting for their turn. The next connection
+// must not get them.
+async function dropAndReconnect(w, check) {
+    const first = await w.connect() && await w.contacts();
+    await w.page.evaluate(() => { for (let i = 0; i < 4; i++) window.__mcApp._companionCli1('get name'); });
+    await w.drop();
+    const from = w.radio.commands().length, down = await w.disconnected();
+    await w.page.click('#disconnectAlarmClose', { timeout: 3000 });
+    const again = await w.connect();
+    check('the drop is noticed and the next connection works', first && down && again, [first, down, again].join());
+    await w.settled();
+    check('…knowing the firmware again', await w.page.isVisible('#cliInput'));
+    check('…and without commands meant for the last one', !w.radio.commands().slice(from).includes('get name'), w.radio.commands().slice(from).join());
+}
+
+// The kinds of writes the radio got: 'false' without response, 'true' with.
+const acks = w => [...new Set(w.radio.log.filter(e => e.op === 'write').map(e => e.ack))].join();
+
 const scenarios = {
     // Linux: a paired device's objects live on, and so does the subscription.
     async 'connecting again and again, the browser keeps the device (Linux)'(check) {
         await world(new Radio(), async w => {
-            const ok = [];
-            for (let i = 0; i < 3; i++) ok.push(await w.connect(), await w.disconnect());
-            check('three connections work', ok.every(Boolean), ok.join());
+            const wrong = await threeTimes(w);
+            check('three connections work, and each counts a packet once', !wrong, wrong);
             check('…with a single subscription and no unsubscribing', w.radio.count('subscribe') === 1 && w.radio.count('unsubscribe') === 0,
                 `subscribe ${w.radio.count('subscribe')}, unsubscribe ${w.radio.count('unsubscribe')}`);
             check('…so the radio has nothing to store after the first one', w.radio.stored === 1, `stored ${w.radio.stored}×`);
@@ -309,9 +436,8 @@ const scenarios = {
     // Windows, macOS, Android: the objects go with the connection.
     async 'connecting again and again, the browser starts anew (Windows, macOS, Android)'(check) {
         await world(new Radio(), async w => {
-            const ok = [];
-            for (let i = 0; i < 3; i++) { ok.push(await w.connect(), await w.disconnect()); await w.drop(); }
-            check('three connections work', ok.every(Boolean), ok.join());
+            const wrong = await threeTimes(w, () => w.drop());
+            check('three connections work, and each counts a packet once', !wrong, wrong);
             check('…each subscribes, none unsubscribes', w.radio.count('subscribe') === 3 && w.radio.count('unsubscribe') === 0,
                 `subscribe ${w.radio.count('subscribe')}, unsubscribe ${w.radio.count('unsubscribe')}`);
             check('…so the radio has nothing to store after the first one', w.radio.stored === 1, `stored ${w.radio.stored}×`);
@@ -321,12 +447,7 @@ const scenarios = {
 
     async 'the link drops by itself'(check) {
         await world(new Radio(), async w => {
-            const first = await w.connect();
-            await w.drop();
-            const down = await w.disconnected();
-            await w.page.click('#disconnectAlarmClose', { timeout: 3000 });
-            const again = await w.connect();
-            check('the drop is noticed and the next connection works', first && down && again, [first, down, again].join());
+            await dropAndReconnect(w, check);
             check('nothing unsubscribes', w.radio.count('unsubscribe') === 0);
         });
     },
@@ -348,17 +469,40 @@ const scenarios = {
 
     // The first reply can take a while, e.g. while the radio writes to its flash.
     async 'a radio that answers late'(check) {
-        for (const ms of [290, 900]) await world(new Radio({ delays: [ms] }), async w => {
+        for (const ms of [290, 900]) await world(new Radio({ delay: (late => () => late.shift())([ms]) }), async w => {
             const ok = await w.connect() && await w.contacts();
             check(`first reply after ${ms} ms: connects and reads the contacts`, ok, await w.page.textContent('#contactsLoadingMsg'));
             await w.settled();
             check('…asking for them once', w.radio.count('write', 4) === 1 && !w.radio.count('unsubscribe'), `asked ${w.radio.count('write', 4)}×`);
-            check('…no two commands get in each other\'s way', await w.refused() === '', `refused ${await w.refused()}`);
+        }, { source: 'device' });
+    },
+
+    async 'slow writes: no command gets in another one\'s way'(check) {
+        await world(new Radio({ writeMs: 350 }), async w => {
+            const ok = await w.connect() && await w.contacts();
+            check('it connects and reads the contacts', ok && w.radio.count('write', 4) === 1, `asked ${w.radio.count('write', 4)}×, ${await w.page.textContent('#contactsLoadingMsg')}`);
+            await w.settled();
+            // With the position from the radio there is a question every second.
+            await w.page.waitForFunction(() => window.__writing, null, { polling: 5, timeout: 4000 });
+            await w.page.click('#discoverBtn');
+            await sleep(1500);
+            check('Discover nodes gets through, too', w.radio.count('write', 0x37) === 1, w.radio.log.slice(-6).map(e => e.data[0]).join());
         }, { source: 'device' });
         await world(new Radio(), async w => {
             await w.page.evaluate(() => { let n = 0; window.__refuse = d => d[0] === 4 && !n++; });
             await w.connect();
-            check('a contact request the browser refuses is repeated', await w.contacts(6000) && w.radio.count('write', 4) === 1, `asked ${w.radio.count('write', 4)}×, refused ${await w.refused()}`);
+            check('a contact request the browser refuses all the same is repeated', await w.contacts(6000) && w.radio.count('write', 4) === 1, `asked ${w.radio.count('write', 4)}×`);
+        }, { source: 'device' });
+    },
+
+    // Any question about the position would break it off (see Radio.contactList).
+    async 'a long contact list, position from the radio'(check) {
+        await world(new Radio({ contacts: 120 }), async w => {
+            await w.connect();
+            const p = await w.packet();
+            const ok = await w.contacts(9000), n = await w.page.evaluate(() => window.__mcApp._contactsFetchedKeys.size);
+            check('it is read at the first go', ok && n === 120 && w.radio.count('write', 4) === 1, `${n} contacts, asked ${w.radio.count('write', 4)}×`);
+            check('…and a packet isn\'t held up by it', p?.lat === 50.1 && p.waited < 500, JSON.stringify(p));
         }, { source: 'device' });
     },
 
@@ -377,10 +521,27 @@ const scenarios = {
             await sleep(5300);
             check('…and the first one doesn\'t carry on beside it', w.radio.count('subscribe') === 1 && w.radio.count('write', 4) === 1 && !w.radio.count('unsubscribe'),
                 w.radio.log.map(e => e.op === 'write' ? e.data[0] : e.op).join());
-            const n = await w.page.evaluate(() => window.__got.length);
             await w.packet();
-            check('…a packet counts once', await w.page.evaluate(() => window.__got.length) === n + 1);
+            check('…a packet counts once', await w.got() === 1, `${await w.got()}×`);
             check('no errors', !w.errors.length && !w.dialogs.length, [...w.errors, ...w.dialogs].join(' | '));
+        });
+        // While subscribing, e.g. with the PIN dialog open. The subscription
+        // still comes about, and belongs to the first attempt (Linux).
+        await world(new Radio({ subscribeMs: 1500 }), async w => {
+            await w.pick();
+            await sleep(900);
+            await w.disconnect();
+            await sleep(1500);
+            check('cancelled while subscribing: the next attempt connects', await w.connect() && !w.radio.count('unsubscribe'), await w.status());
+        });
+        // While the contacts are being asked for.
+        await world(new Radio({ ackOnly: true, writeMs: 400 }), async w => {
+            await w.pick();
+            for (let i = 0; i < 400 && !w.radio.count('write', 4); i++) await sleep(10);
+            await w.disconnect();
+            await sleep(300);
+            check('cancelled while asking for the contacts: no error is left behind', w.radio.count('write', 4) === 1 && !/failed/.test(await w.page.textContent('#contactsLoadingMsg')),
+                await w.page.textContent('#contactsLoadingMsg'));
         });
     },
 
@@ -400,11 +561,13 @@ const scenarios = {
     },
 
     async 'the first connection to an ESP32 has to pair'(check) {
-        await world(new Radio({ pin: 7000 }), async w => {
+        await world(new Radio({ ackOnly: true, pin: 7000 }), async w => {
+            const from = Date.now();
             await w.pick();
             const hint = await w.unanswered() && /PIN/.test(await w.page.textContent('#emptyState'));
-            const ok = await w.connected(9000) && await w.contacts();
-            check('the PIN is asked for, and then all goes on as usual', hint && ok, `hint ${hint}, ${await w.status()}`);
+            const ok = await w.connected(9000), took = Date.now() - from;
+            check('the PIN is asked for right away', took < 9500, `connected after ${took} ms, 7000 of them for entering the PIN`);
+            check('…the page mentions it after a while, and then all goes on as usual', hint && ok && await w.contacts(), `hint ${hint}, ${await w.status()}`);
             await w.settled();
             check('…with the name, the position and the firmware of the radio', await w.page.textContent('#connectedDeviceName') === 'MeshCore-test'
                 && await w.page.evaluate(() => window.__mcApp._selfPubKey != null && window.__mcApp._fwVer === 14) && await w.saved() === 'MeshCore-test',
@@ -417,14 +580,42 @@ const scenarios = {
     },
 
     async 'a radio that wants every frame acknowledged (Pico W)'(check) {
-        await world(new Radio({ ackOnly: true }), async w => {
-            await w.pick();
-            check('it connects and reads the contacts', await w.connected(9000) && await w.contacts(), await w.status());
+        await world(new Radio({ ackOnly: true, dropsUnacked: true }), async w => {
+            check('it connects and reads the contacts', await w.connect() && await w.contacts(), await w.status());
             await w.settled();
-            check('…once each', w.radio.count('write', 4) === 1 && w.radio.count('write', 22) === 1);
+            check('…once each, all acknowledged', w.radio.count('write', 4) === 1 && w.radio.count('write', 22) === 1 && acks(w) === 'true', acks(w));
             check('…and packets get its position', (await w.packet())?.lat === 50.1);
             check('no errors', !w.errors.length && !w.dialogs.length, [...w.errors, ...w.dialogs].join(' | '));
         }, { source: 'device' });
+    },
+
+    // …and doesn't say so. It reports packets all the same.
+    async 'a radio that drops our frames, in a busy mesh'(check) {
+        await world(new Radio({ dropsUnacked: true }), async w => {
+            await w.pick();
+            await sleep(1500);
+            await w.hears();
+            await sleep(500);
+            check('a packet doesn\'t count as its answer', !/^Connected/.test(await w.status()), await w.status());
+            check('…with acknowledgement it answers', await w.connected(9000) && await w.contacts(), await w.status());
+            check('…and the subscription, which works, is left alone', !w.radio.count('unsubscribe'));
+        });
+    },
+
+    async 'the Android app'(check) {
+        await world(new Radio(), async w => {
+            const wrong = await threeTimes(w);
+            check('three connections work, and each counts a packet once', !wrong, wrong);
+            check('…and the subscription stays', w.radio.stored === 1, `changed ${w.radio.stored}×`);
+            check('…writes go without acknowledgement', acks(w) === 'false', acks(w));
+            await dropAndReconnect(w, check);
+            check('no errors', !w.errors.length && !w.dialogs.length, [...w.errors, ...w.dialogs].join(' | '));
+        }, { android: true, source: 'device' });
+        await world(new Radio({ ackOnly: true, dropsUnacked: true }), async w => {
+            check('an ESP32 or a Pico W connects, too', await w.connect() && await w.contacts(), await w.status());
+            check('…writes go with acknowledgement', acks(w) === 'true', acks(w));
+            check('no errors', !w.errors.length && !w.dialogs.length, [...w.errors, ...w.dialogs].join(' | '));
+        }, { android: true, source: 'device' });
     },
 
     async 'a silent radio'(check) {
@@ -442,7 +633,7 @@ const scenarios = {
     async 'a silent radio, cancelled'(check) {
         await world(new Radio({ ignore: 1 }), async w => {
             await w.pick();
-            await w.page.waitForFunction(() => window.__mcApp._bleFrameSeen, null, { timeout: 3000 });
+            for (let i = 0; i < 300 && !w.radio.count('write', 1); i++) await sleep(10);
             const down = await w.disconnect();
             const before = w.radio.log.length;
             await sleep(5300);
@@ -506,15 +697,47 @@ const scenarios = {
             await state('off by a switch on the radio: the same as off', '> on, off(hw), 6 sats 3h ago, continuous', 'GPS off, fixed position', true);
             await state('no GPS: said so, packets get the reported position', 'Error, gps provider not found', 'no GPS reported', true);
             await state('fix again: packets get it again', '> on, active, 1 sats 0s ago, continuous', 'GPS 1 sat', true);
+            check('no errors', !w.errors.length && !w.dialogs.length, [...w.errors, ...w.dialogs].join(' | '));
+        }, { source: 'device' });
+    },
 
-            // the console shares the reply frame with the question about the GPS
+    async 'position from the radio: signal lost and found'(check) {
+        await world(new Radio({ gps: '> on, active, 7 sats 4m ago, continuous' }), async w => {
+            await w.connect(); await w.settled();
+            await w.waitNote('⚠ GPS fix 4 min old');
+            const from = await w.got();
+            // The signal is back, and the app asks about it at that very moment.
+            // The radio takes up to a second to put the new fix into the
+            // position it reports.
+            w.radio.gps = '> on, active, 8 sats 0s ago, continuous';
+            setTimeout(() => { w.radio.lat = 50.9; }, 950);
+            await w.page.evaluate(() => { const d = window.__mcApp.devicePos; d._gpsAt = 0; d.ask(); });
+            for (let i = 0; i < 60; i++) { await w.hears(); await sleep(50); }
+            const got = await w.page.evaluate(k => window.__got.slice(k).map(g => g.lat), from);
+            const at = lat => got.filter(l => l === lat).length;
+            check('no packet gets the position where the signal was lost', got.length === 60 && !at(50.1), `${at(null)} without a position, ${at(50.1)} with the old one, ${at(50.9)} with the new one`);
+            check('…and soon they get the new one', at(50.9) > 10 && await w.note() === 'GPS 8 sats', `${at(50.9)}, ${await w.note()}`);
+        }, { source: 'device' });
+    },
+
+    // Its commands and the question about the GPS get the same kind of reply.
+    async 'the companion console'(check) {
+        await world(new Radio(), async w => {
+            await w.connect(); await w.settled();
+            await w.waitNote('GPS 7 sats');
+            await sleep(700);
+            // The reply about the GPS takes so long that the console is waiting for its own by then.
+            const n = w.radio.commands().length;
+            w.radio.gps = '> on, active, 9 sats 0s ago, continuous';
+            w.radio.delay = d => d[0] === 66 ? (Buffer.from(d.subarray(1)).toString() === 'st|gps' ? 600 : 400) : 0;
+            await w.page.evaluate(() => { window.__mcApp.devicePos._gpsAt = 0; });
+            for (let i = 0; i < 300 && w.radio.commands().length === n; i++) await sleep(5);
             await w.page.fill('#cliInput', 'ver');
             await w.page.click('#cliSend');
-            await now('> on, active, 9 sats 0s ago, continuous');
-            await w.waitNote('GPS 9 sats');
+            await sleep(1500);
             const log = await w.page.textContent('#cliLog');
-            check('the console gets its own reply, never the one about the GPS', log.includes('v1.19.0 (fake)') && !log.includes('sats'), log);
-            check('no errors', !w.errors.length && !w.dialogs.length, [...w.errors, ...w.dialogs].join(' | '));
+            check('it gets its own reply, never the one about the GPS', log.includes('v1.19.0 (fake)') && !log.includes('sats'), log);
+            check('…which arrives, too', await w.waitNote('GPS 9 sats'), await w.note());
         }, { source: 'device' });
     },
 
@@ -526,8 +749,7 @@ const scenarios = {
             const log = w.radio.log.slice(from).filter(e => e.op === 'write');
             const gps = log.filter(e => e.data[0] === 66).length, pos = log.filter(e => e.data[0] === 1).length;
             check('the position about once a second, the GPS every 5 s', pos >= 9 && pos <= 13 && gps >= 2 && gps <= 3, `${pos} positions, ${gps} GPS questions in ${Date.now() - t} ms`);
-            const gaps = log.slice(1).map((e, i) => e.t - log[i].t);
-            check('two questions never go out together', Math.min(...gaps) >= 15, `smallest gap ${Math.min(...gaps)} ms`);
+            check('…and the page goes on saying that it is connected', await w.status() === 'Connected (companion)', await w.status());
         }, { source: 'device' });
     },
 
@@ -569,6 +791,34 @@ const scenarios = {
             const lost = await w.packet();
             check('a new GPS state doesn\'t make an old position current', lost?.lat === null && w.radio.commands().length === n + 1,
                 `${JSON.stringify(lost)}, ${w.radio.commands().length - n} GPS questions`);
+        }, { source: 'device' });
+    },
+
+    async 'position from the radio: a waiting packet is not lost'(check) {
+        await world(new Radio(), async w => {
+            await w.connect(); await w.settled();
+            await w.page.evaluate(() => clearInterval(window.__mcApp._deviceRefreshTimer));
+            w.radio.ignore = Infinity;
+            const wait = async () => {
+                await w.page.evaluate(() => { window.__mcApp.devicePos._readAt -= 5000; });
+                const n = await w.got();
+                await w.hears();
+                return n === await w.got();
+            };
+            let n = 0;
+            for (const [when, act] of [
+                ['Stop is pressed', () => w.page.click('#pauseBtn')],
+                ['the page is hidden', () => w.page.evaluate(() => window.__mcApp._persistOnHide())],
+                ['the source is switched', () => w.page.selectOption('#locSourceSelect', 'phone')],
+                ['the link drops', () => w.drop().then(() => w.disconnected())],
+            ]) {
+                const waited = await wait();
+                await act();
+                const got = await w.page.evaluate(k => window.__got.slice(k).map(g => g.lat), n++);
+                check(`${when}: it is stored with the last position`, waited && got.length === 1 && got[0] === 50.1, `waited ${waited}, stored ${JSON.stringify(got)}`);
+                if (when.startsWith('Stop')) await w.page.click('#pauseBtn');
+                if (when.includes('source')) await w.page.selectOption('#locSourceSelect', 'device');
+            }
         }, { source: 'device' });
     },
 

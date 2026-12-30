@@ -10,7 +10,7 @@ import { ContactsDirectory } from './contacts-directory.js?v=2';
 import { SelectionModel } from './selection-model.js?v=1';
 import { ColumnModel } from './column-model.js?v=3';
 import { ConnectionState, ReconnectController } from './connection-state.js?v=6';
-import { DevicePosition, GPS_COMMAND, gpsReplyText, gpsNote, isGpsStale } from './device-position.js?v=1';
+import { DevicePosition, GPS_COMMAND, gpsReplyText, gpsNote, isGpsStale } from './device-position.js?v=2';
 import { matchRadioPreset, formatRadioConfig, parseApiPresets, setActivePresets, PRESETS_CONFIG_URL } from './radio-presets.js?v=3';
 import { buildCsv, parseCsv } from './csv.js?v=8';
 import { Store } from './storage.js?v=1';
@@ -87,8 +87,9 @@ class MeshCoreApp {
         this._bleAttempt = null;           // token of the newest BLE connection attempt — see connectToDevice
         this._bleSubscribers = new Map();  // device id → Set of the characteristic objects that may have its subscription — see _bleListen
         this._bleUnlisten = null;
-        this._bleFrameSeen = null;         // called with true on the next frame, false when the connection ends — see _bleHello
+        this._bleHelloDone = null;         // called with true when the radio answers our greeting, false when the connection ends — see _bleHello
         this._bleAck = false;              // send to this radio with acknowledgement (write *with* response) — see _connectToDeviceInner
+        this._bleWriteChain = null;        // the writes of this connection, one after another — see _bleWrite
         // The connection LIFECYCLE — transport kind ('ble'/'serial'), companion/
         // repeater mode, established/intentional/surprise bookkeeping — lives in
         // ConnectionState, and the auto-reconnect try/backoff/give-up cycle in
@@ -150,9 +151,7 @@ class MeshCoreApp {
             now:          () => Date.now(),
             // Never while contacts are being fetched: re-issuing APP_START
             // mid-stream disrupts the companion's contact dump and stalls it.
-            // Nor while still connecting: that sends commands of its own, and
-            // Chrome (Windows, Android) refuses a write while another is under
-            // way — it would be the contact request that fails.
+            // Nor while still connecting: that asks for what it needs itself.
             canAsk:       () => this.conn.mode === 'companion' && this.conn.established && this._canSend()
                                 && !this._contactsFetchActive && !this._toolBusy,
             wantsGps:     () => this._locSource === 'device' && this._companionCli(),
@@ -1293,7 +1292,7 @@ class MeshCoreApp {
             'loc-warn-gps':
                 'Packets are being captured WITHOUT a position: the GPS in the connected radio is on, but it has no current fix — none since it was switched on, or the last one is more than 30 s old. The radio keeps reporting its last known position, which may be far from where it is now, so the app doesn\'t use it. Packets are stored and measured normally, but they will not appear on the 3D map. Give the radio a clear view of the sky and wait for a fix. If the radio stays in one place, or has no GPS after all, turn its GPS off ("gps off" in the companion console) — packets then get the fixed position it reports. If its GPS wakes up only now and then ("gps period"), "gps period 0" keeps it on all the time.',
             'loc-gps-ok':
-                'The GPS in the connected radio has a current fix from this many satellites, so newly received packets get its position. Should the last fix get more than 30 s old, packets are stored without a position and a warning appears here instead.',
+                'The GPS in the connected radio has a current fix from this many satellites, so newly received packets get its position. Should the last fix get more than 30 s old, packets are stored without a position and a warning appears here instead. One thing the app can\'t check: another app may have made the radio update the position it reports only every few minutes (MeshCore Open does, by the "Update interval" on its Location page). Packets then get the position from the last update. With firmware v1.19.0, restarting the radio puts that right.',
             'loc-gps-fixed':
                 'The GPS in the connected radio is switched off, or the radio has none — most boards answer the same in both cases. Packets get the position the radio reports: the one set in it, or the last one its GPS found. That is fine for a radio that stays in one place. If it moves, turn its GPS on ("gps on" in the companion console, or the GPS switch on the radio if it has one). If it moves and has no GPS, choose the position of this phone / browser instead.',
             'loc-gps-none':
@@ -1687,6 +1686,12 @@ class MeshCoreApp {
         const txCharacteristic = await service.getCharacteristic(NUS_TX);
         if (gone()) return;
         this.bleRxCharacteristic = rxCharacteristic;
+        this._bleWriteChain = null;
+        // An ESP32 and a Pico W offer only writes with response. The other kind
+        // they ignore — the Pico W always, the ESP32 as long as we aren't
+        // paired, whereas its refusal of a write with response is what makes
+        // the phone or computer ask for the PIN.
+        this._bleAck = rxCharacteristic.properties?.writeWithoutResponse === false;
         // Noted before subscribing: cancelled halfway, the subscription may still
         // come about, with nobody listening.
         let holders = this._bleSubscribers.get(device.id);
@@ -1708,29 +1713,30 @@ class MeshCoreApp {
             await txCharacteristic.startNotifications();
         }
         if (gone()) return;
-        this._bleListen(holders);
+        const heard = this._bleListen(holders);
 
         const say = t => { const p = this.emptyState?.querySelector('p'); if (p) p.textContent = t; };
-        this._bleAck = false;
-        for (let first = true; !await this._bleHello(); first = false) {
+        const silence = setTimeout(() => {
             if (gone()) return;
-            if (!first) continue;
-            // Silence. Perhaps this is no MeshCore radio: the list offers any
-            // device with this Bluetooth service.
+            // Perhaps this is no MeshCore radio: the list offers any device with
+            // this Bluetooth service. Or our greeting is waiting for the PIN.
             this.updateStatus('Connected, no answer yet', 'connecting');
             say('Connected, but the device doesn\'t answer yet. If you are asked for a PIN, enter the radio\'s. If nothing happens, it may not be a MeshCore companion radio.');
-            // Or it is an ESP32 we aren't paired with. It drops what we send
-            // without a word; only when we want an acknowledgement does it
-            // refuse, and that makes the phone or computer ask for the PIN.
-            // (A Pico W takes nothing without acknowledgement, paired or not.)
+        }, BLE_SILENCE_MS);
+        for (let first = true; !await this._bleHello(); first = false) {
+            if (gone()) return;
+            // Perhaps this radio, too, ignores what we send without wanting an
+            // acknowledgement.
             this._bleAck = true;
             // Or the browser is holding on to a dead subscription from an
             // earlier session (the reason we used to reset it on every connect).
+            if (!first || heard()) continue;
             try { await txCharacteristic.stopNotifications(); } catch (e) {}
             if (gone()) return;
             await txCharacteristic.startNotifications();
             if (gone()) return;
         }
+        clearTimeout(silence);
         if (gone()) return;
         await new Promise(r => setTimeout(r, 300));
         if (gone()) return;
@@ -1764,7 +1770,8 @@ class MeshCoreApp {
         this._startConnectionMonitor();
     }
 
-    // Receive the radio's frames, until _bleUnlisten() is called.
+    // Receive the radio's frames, until _bleUnlisten() is called. Returns a
+    // function that tells whether any have come.
     //
     // Chrome hands them to the characteristic object that made the
     // subscription. On Linux it keeps a paired radio's subscription when the
@@ -1774,7 +1781,9 @@ class MeshCoreApp {
     // also keeps them from being garbage-collected) and listen on all of them.
     _bleListen(holders) {
         const on = [...holders];
+        let heard = false;
         const onData = e => {
+            heard = true;
             // Now we know which one has it.
             if (holders.size > 1 || !holders.has(e.target)) { holders.clear(); holders.add(e.target); }
             this.handleData(e);
@@ -1784,24 +1793,26 @@ class MeshCoreApp {
             this._bleUnlisten = null;
             for (const ch of on) ch.removeEventListener('characteristicvaluechanged', onData);
         };
+        return () => heard;
     }
 
-    // Say hello (APP_START) and wait for the radio to answer: true with the next
-    // frame from it, false when none comes for BLE_SILENCE_MS or the connection
-    // ends.
+    // Say hello (APP_START) and wait for the reply (SELF_INFO): true when it
+    // comes, false when it doesn't within BLE_SILENCE_MS or the connection ends.
+    // No other frame will do: a radio reports the packets it hears even when
+    // our commands don't reach it.
     async _bleHello() {
-        let answer, timer;
-        const answered = new Promise(resolve => { answer = resolve; });
-        this._bleFrameSeen = answer;
+        let done, timer;
+        const answered = new Promise(resolve => { done = resolve; });
+        this._bleHelloDone = done;
         try {
             // With acknowledgement, this waits until the user has entered the
             // PIN, and it may fail for taking too long — so just try again then.
             try { await this.sendAppStart(); } catch (e) { if (!this._bleAck) throw e; }
-            timer = setTimeout(() => answer(false), BLE_SILENCE_MS);
+            timer = setTimeout(() => done(false), BLE_SILENCE_MS);
             return await answered;
         } finally {
             clearTimeout(timer);
-            if (this._bleFrameSeen === answer) this._bleFrameSeen = null;   // a newer attempt may have its own
+            if (this._bleHelloDone === done) this._bleHelloDone = null;   // a newer attempt may have its own
         }
     }
 
@@ -2523,9 +2534,11 @@ class MeshCoreApp {
     // otherwise).
     async _readRxGain() {
         const parse = r => { const m = typeof r === 'string' && r.match(/^>\s*(on|off)\b/i); return m ? m[1].toLowerCase() === 'on' : null; };
+        const link = this._link();
         const boost = parse(await this._companionCli1('get radio.rxgain'));
+        if (this._link() !== link) return;   // disconnected; a new connection asks for itself
         const fem = parse(await this._companionCli1('get radio.fem.rxgain'));
-        if (this.conn.mode !== 'companion') return;
+        if (this._link() !== link || this.conn.mode !== 'companion') return;
         const apply = (wrapId, chkId, v) => {
             document.getElementById(wrapId)?.classList.toggle('hidden', v == null);
             const c = document.getElementById(chkId);
@@ -2767,8 +2780,11 @@ class MeshCoreApp {
     // order, and an old firmware answers the stats poll with the same ERR
     // code we wait for. Resolves to the reply payload, or null on timeout.
     _companionCall(bytes, codes, timeoutMs = 5000) {
+        // For this connection, not for whichever is up when its turn comes.
+        const link = this._link();
+        const gone = () => this._link() !== link || !this._canSend() || this.conn.mode !== 'companion';
         const run = async () => {
-            if (this.conn.mode !== 'companion' || !this._canSend()) return null;
+            if (gone()) return null;
             // Not into a contact dump or a Discover (whose OK/ERR would look
             // like our reply), nor while a timed-out call's reply may still
             // arrive (it would be taken as this call's) — up to 30 s.
@@ -2778,7 +2794,7 @@ class MeshCoreApp {
             this._toolBusy = true;
             try {
                 await new Promise(r => setTimeout(r, 300));
-                if (this.conn.mode !== 'companion' || !this._canSend()) return null;
+                if (gone()) return null;
                 return await new Promise(resolve => {
                     const finish = p => { clearTimeout(timer); if (this._toolWaiter === w) this._toolWaiter = null; resolve(p); };
                     const w = { codes, resolve: finish };
@@ -3030,15 +3046,31 @@ class MeshCoreApp {
         if (this.conn.transportKind === 'serial') {
             await this._serialSendFrame(bytes);
         } else if (this.bleRxCharacteristic) {
-            await (this._bleAck ? this.bleRxCharacteristic.writeValueWithResponse(bytes)
-                                : this.bleRxCharacteristic.writeValueWithoutResponse(bytes));
+            await this._bleWrite(bytes);
         }
     }
 
-    // True when a transport is up and able to accept commands.
-    _canSend() {
-        return this.conn.transportKind === 'serial' ? !!this.serialPort : !!this.bleRxCharacteristic;
+    // Bluetooth writes go one after another, like those to the serial port
+    // (_serialWriteBytes): Chrome on Windows and Android refuses a write while
+    // the previous one is still under way, and the command would be lost.
+    _bleWrite(bytes) {
+        const rx = this.bleRxCharacteristic;
+        const p = (this._bleWriteChain ?? Promise.resolve()).then(async () => {
+            if (this.bleRxCharacteristic !== rx) return;   // its connection is over
+            await (this._bleAck ? rx.writeValueWithResponse(bytes) : rx.writeValueWithoutResponse(bytes));
+        });
+        this._bleWriteChain = p.catch(() => {});
+        return p;
     }
+
+    // What the current connection writes to, null when there is none. Also
+    // tells one connection from the next.
+    _link() {
+        return this.conn.transportKind === 'serial' ? this.serialPort : this.bleRxCharacteristic;
+    }
+
+    // True when a transport is up and able to accept commands.
+    _canSend() { return !!this._link(); }
 
     async sendAppStart() {
         // CMD_APP_START = [0x01, app_ver 0x03, 6 padding bytes, app_name (UTF-8)].
@@ -3108,6 +3140,7 @@ class MeshCoreApp {
         this._armContactsWatchdog();
         try { await this._sendFrame(cmd); }
         catch (e) {
+            if (!this._contactsFetchActive) return;   // disconnected meanwhile
             this._setContactsError('Contact request failed: ' + (e?.message || e));
             // Let the watchdog repeat it, or give up in the end: all the polls
             // wait for this fetch to be over.
@@ -3489,8 +3522,9 @@ class MeshCoreApp {
     // --- Data handling ---
 
     handleData(event) {
-        this._bleFrameSeen?.(true);
-        this.handlePayload(new Uint8Array(event.target.value.buffer));
+        const payload = new Uint8Array(event.target.value.buffer);
+        if (payload[0] === 0x05) this._bleHelloDone?.(true);   // SELF_INFO
+        this.handlePayload(payload);
     }
 
     handlePayload(payload) {
@@ -8067,7 +8101,7 @@ class MeshCoreApp {
     }
 
     onDisconnected() {
-        this._bleFrameSeen?.(false);
+        this._bleHelloDone?.(false);
         this.devicePos.release();   // while the position and the capture still stand
         this.releaseWakeLock();
         this._stopRepeaterPolling();

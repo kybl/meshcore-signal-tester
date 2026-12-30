@@ -19,7 +19,6 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Base64
 import android.widget.Toast
-import org.json.JSONArray
 import org.json.JSONObject
 import java.util.ArrayDeque
 import java.util.UUID
@@ -363,8 +362,8 @@ class BleManager(private val context: Context, private val js: JsApi) {
             }
             val services = JSONObject()
             for (s in g.services) {
-                val chars = JSONArray()
-                for (c in s.characteristics) chars.put(c.uuid.toString())
+                val chars = JSONObject()
+                for (c in s.characteristics) chars.put(c.uuid.toString(), c.properties)
                 services.put(s.uuid.toString(), chars)
             }
             js.resolve(reqId, true, JSONObject().put("services", services).toString())

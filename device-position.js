@@ -93,6 +93,7 @@ const GPS_REASK_MS  = 60000;   // …and when the answer isn't likely to change
 const GPS_REPLY_MS  = 10000;   // an unanswered question may be repeated after this
 const READING_MS    = 3000;    // a packet needs a position read at most this long ago…
 const HOLD_MS       = 2000;    // …and waits this long at most for a new one
+const UPDATE_MS     = 1000;    // how often the radio puts the current fix into the position it reports
 
 // Wall clock on purpose: it goes on while the phone sleeps, performance.now()
 // may not. A clock set back counts as a long time, i.e. "ask again".
@@ -126,10 +127,14 @@ export class DevicePosition {
         clearTimeout(this._holdTimer);
         this._held = [];
         this._readAt = null;       // when the last position arrived
-        this._gps = null;          // last GPS state (parseGpsStatus) and…
-        this._gpsAt = null;        // …when it arrived
         this._gpsAskedAt = null;   // when the question still waiting for its reply was sent
-        this._unknownReplies = 0;  // "Unknown command" replies, until there's a proper one
+        this._setGps(null, null);
+    }
+
+    _setGps(gps, at) {
+        this._gps = gps;           // last GPS state (parseGpsStatus) and…
+        this._gpsAt = at;          // …when it arrived
+        this._regained = null;     // a newer one that doesn't count yet: { gps, at, fixAt } — see gotGps
     }
 
     // What is known about the radio's GPS, with the age of the fix as of now;
@@ -144,8 +149,8 @@ export class DevicePosition {
     }
 
     // Ask for a new reading. When the GPS state is due as well, that question
-    // goes first, and its reply sends the other one: an nRF52 radio takes two
-    // commands arriving together for a single one and understands neither.
+    // goes first, and its reply sends the other one: the position should be the
+    // newer of the two.
     ask() {
         if (!this.d.canAsk()) return;
         const now = this.d.now();
@@ -166,20 +171,23 @@ export class DevicePosition {
 
     gotGps(text) {
         this._gpsAskedAt = null;
-        const s = parseGpsStatus(text);
-        // "Unknown command" can also mean that the question got garbled (see
-        // ask). So it takes two to call the firmware older, and none will do
-        // once there has been a proper answer.
-        this._unknownReplies = s.state === 'unsupported' ? this._unknownReplies + 1 : -Infinity;
-        if (s.state !== 'unsupported' || this._unknownReplies >= 2) {
-            this._gps = s;
-            this._gpsAt = this.d.now();
+        const gps = parseGpsStatus(text), at = this.d.now();
+        if (isGpsStale(this._gps) && gps.state === 'on' && !isGpsStale(gps)) {
+            // The GPS has found its signal again. But the position we have is
+            // still the one where it was lost, and so may the next one be, if
+            // the radio hasn't updated it yet. So this counts only once we have
+            // read a position that must be a newer one.
+            this._regained = { gps, at, fixAt: this._regained?.fixAt ?? at - gps.ageS * 1000 };
+        } else {
+            this._setGps(gps, at);
         }
         if (this.d.canAsk()) this.d.sendPosition();
     }
 
     gotPosition() {
         this._readAt = this.d.now();
+        const next = this._regained;
+        if (next && longerThan(UPDATE_MS, next.fixAt, this._readAt)) this._setGps(next.gps, next.at);
         this.release();
     }
 
