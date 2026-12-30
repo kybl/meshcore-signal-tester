@@ -1,7 +1,7 @@
 // MeshCore Signal Tester Application
 import { MeshCoreDecoder, Utils } from './vendor/meshcore-decoder.js?v=6';
-import { Signal3DMap } from './signal3d.js?v=166';
-import { CaptureModel } from './capture-model.js?v=7';
+import { Signal3DMap } from './signal3d.js?v=167';
+import { CaptureModel } from './capture-model.js?v=8';
 import { TableCache } from './table-cache.js?v=4';
 import { ChartCache } from './chart-cache.js?v=2';
 import { MapCache } from './map-cache.js?v=4';
@@ -383,32 +383,51 @@ class MeshCoreApp {
                 ? wrap.nextElementSibling : null;
             this._attachResizeHandle(wrap, 'chart-resize-handle', 80, footer);
         });
-        setInterval(() => {
-            if (!this.windows.frozenAt) { this._advanceLiveZoom(); this._scheduleChartRender(); }
-            if (isFinite(this.windows.displayMs)) {
-                const cutoff = this.windows.displayCutoff();
-                this.signalMap?.setDisplayCutoff?.(cutoff);
-                // Re-render the tables only when the moving cutoff actually
-                // drops something — rebuilding them every 2 s cleared any text
-                // the user had selected and cost a full table build each tick.
-                // Count + oldest visible: a row ageing out while a new one
-                // arrives leaves the count equal but moves the oldest.
-                let rows = 0, reps = 0, oldest = Infinity;
-                for (const d of this.model.recentValues()) {
-                    if (d.lastSeen >= cutoff) { rows++; if (d.firstSeen < oldest) oldest = d.firstSeen; }
-                }
-                for (const [, d] of this.columns.statsEntries()) if (d.lastSeen >= cutoff) reps++;
-                const sig = rows + '|' + reps + '|' + oldest + '|' + (cutoff > oldest ? 1 : 0);
-                if (sig !== this._displayTickSig) {
-                    this._displayTickSig = sig;
-                    this._renderRepTable();
-                    this._renderMsgTable();
-                }
-            }
-            this._updateStats();
-            this._updateLocSourceWarning();
-        }, 2000);
+        setInterval(() => { if (!document.hidden) this._tick(); }, 2000);
         this._scheduleMidnightRerender();
+    }
+
+    // Move everything that depends on the current time, every 2 s.
+    _tick() {
+        if (!this.windows.frozenAt) { this._advanceLiveZoom(); this._scheduleChartRender(); }
+        if (isFinite(this.windows.displayMs)) {
+            const cutoff = this.windows.displayCutoff();
+            this.signalMap?.setDisplayCutoff?.(cutoff);
+            // Re-render the tables only when the moving cutoff actually
+            // drops something — rebuilding them every 2 s cleared any text
+            // the user had selected and cost a full table build each tick.
+            // Count + oldest visible: a row ageing out while a new one
+            // arrives leaves the count equal but moves the oldest.
+            let rows = 0, reps = 0, oldest = Infinity;
+            for (const d of this.model.recentValues()) {
+                if (d.lastSeen >= cutoff) { rows++; if (d.firstSeen < oldest) oldest = d.firstSeen; }
+            }
+            for (const [, d] of this.columns.statsEntries()) if (d.lastSeen >= cutoff) reps++;
+            const sig = rows + '|' + reps + '|' + oldest + '|' + (cutoff > oldest ? 1 : 0);
+            if (sig !== this._displayTickSig) {
+                this._displayTickSig = sig;
+                this._renderRepTable();
+                this._renderMsgTable();
+            }
+        }
+        this._updateStats();
+        this._updateLocSourceWarning();
+    }
+
+    // True while the page is hidden (screen off, another app or tab in front):
+    // there is nobody to draw the tables for. A capture may go on like that for
+    // hours, and building them is most of the work a packet makes. Drawn again
+    // on the return, by _drawAgain().
+    _skipDrawing() {
+        if (document.hidden) this._drawingDue = true;
+        return document.hidden;
+    }
+
+    // The page is visible again: catch up with what came in meanwhile.
+    _drawAgain() {
+        if (this._drawingDue) this._scheduleLiveRender(this._isAtPageBottom());
+        this._drawingDue = false;
+        this._tick();
     }
 
     // At local midnight, every time rendered before the boundary is suddenly
@@ -1282,15 +1301,15 @@ class MeshCoreApp {
             'device-location':
                 'Shows the connected device\'s own position on the map (an upside-down blue cone). While this is on, the app keeps asking the radio for its location, which means more constant work and can drain the battery faster. If you don\'t need it, turn it off.',
             'nav-no-pos-phone':
-                '"Center on me" follows this phone\'s / browser\'s position, but there is no GPS fix yet — location is not enabled/allowed, or a fix hasn\'t arrived. Tap "Enable location" or wait for a fix.',
+                '"Center on me" follows this phone\'s / browser\'s position, but there is no GPS fix yet — location is not enabled/allowed, or a fix hasn\'t arrived. Tap "Enable location" or wait for a fix. Later, without a signal, it stays at the last known position.',
             'nav-no-pos-device':
                 '"Center on me" follows the MeshCore device\'s position (per the "Packet position from" setting), but none is known — no device is connected, or the connected device has no GPS fix and no configured position.',
             'loc-warn-phone':
-                'Packets are being captured WITHOUT a position: there is no phone/browser GPS fix — location is not enabled/allowed, or a fix hasn\'t arrived yet. Packets are stored and measured normally, but they will not appear on the 3D map. Enable location (the button on the 3D map) or wait for a GPS fix.',
+                'Packets are being captured WITHOUT a position: the app doesn\'t know where this phone / computer is now. Either location is not enabled/allowed, or a GPS fix hasn\'t arrived yet, or the last position is too old: when the updates stop, the app uses it for another 30 s if you were moving, otherwise for 2 minutes. (In a browser, updates stop while the page is hidden behind another tab or window; there the position of a computer that wasn\'t moving stays valid.) An error of several kilometers (±) means that the app is allowed only an approximate location. Packets are stored and measured normally, but they will not appear on the 3D map. Enable (precise) location with the button on the 3D map, or wait for a GPS fix.',
             'loc-warn-device':
                 'Packets are being captured WITHOUT a position: the connected MeshCore device reports none — it has no GPS fix and no configured position. Packets are stored and measured normally, but they will not appear on the 3D map.',
             'loc-source':
-                'Where newly received packets get their map position from — already captured data keeps the positions it was stored with. "This phone / browser" (the default) stamps each packet with this device\'s own GPS fix and needs the location permission. "MeshCore device" instead uses the position the connected radio reports (re-read about once a second), so no phone location permission is needed — handy when the radio moves separately from you (mounted on a car while you measure from a laptop without GPS, or on a dog\'s collar roaming the garden). For packets to appear on the map, the radio needs a GPS fix or, with its GPS off, a configured position. With firmware v1.19.0 or newer, the app also checks how old the radio\'s GPS fix is and shows the result next to this setting; a position more than 30 s old isn\'t used. Works with a connected companion; a repeater only ever reports its fixed configured position.',
+                'Where newly received packets get their map position from — already captured data keeps the positions it was stored with. "This phone / browser" (the default) stamps each packet with this device\'s own GPS fix and needs the location permission. Without a GPS signal, the Android app helps itself with the position from WiFi and mobile networks if that is accurate to 100 m; when it has no current position, packets are stored without one and a warning appears next to this setting. "MeshCore device" instead uses the position the connected radio reports (re-read about once a second), so no phone location permission is needed — handy when the radio moves separately from you (mounted on a car while you measure from a laptop without GPS, or on a dog\'s collar roaming the garden). For packets to appear on the map, the radio needs a GPS fix or, with its GPS off, a configured position. With firmware v1.19.0 or newer, the app also checks how old the radio\'s GPS fix is and shows the result next to this setting; a position more than 30 s old isn\'t used. Works with a connected companion; a repeater only ever reports its fixed configured position.',
             'loc-warn-gps':
                 'Packets are being captured WITHOUT a position: the GPS in the connected radio is on, but it has no current fix — none since it was switched on, or the last one is more than 30 s old. The radio keeps reporting its last known position, which may be far from where it is now, so the app doesn\'t use it. Packets are stored and measured normally, but they will not appear on the 3D map. Give the radio a clear view of the sky and wait for a fix. If the radio stays in one place, or has no GPS after all, turn its GPS off ("gps off" in the companion console) — packets then get the fixed position it reports. If its GPS wakes up only now and then ("gps period"), "gps period 0" keeps it on all the time.',
             'loc-gps-ok':
@@ -2161,7 +2180,9 @@ class MeshCoreApp {
         // before we finalise a "Connected" state the live port no longer backs.
         if (this.serialPort !== port) return;
 
-        this._neighborSeen = new Map();
+        // After an automatic reconnect it is the same repeater, and most of its
+        // table is what we have read before — perhaps elsewhere on our way.
+        if (!this.reconnect.active) this._neighborSeen = new Map();
         this._pendingRaw = [];
         this._startRepeaterPolling();
         // Read the repeater's own configured position once, a moment after the
@@ -3844,7 +3865,12 @@ class MeshCoreApp {
         }
         if (this._deviceRefreshTimer) return;   // already polling — don't restart or double-poll
         this.devicePos.ask();                          // refresh now so toggling the marker updates immediately
-        this._deviceRefreshTimer = setInterval(() => this.devicePos.ask(), 1000);
+        // With the page hidden, every fifth turn will do: a packet that finds
+        // the last reading too old asks for a new one (DevicePosition.hold).
+        let turn = 0;
+        this._deviceRefreshTimer = setInterval(() => {
+            if (!document.hidden || ++turn % 5 === 0) this.devicePos.ask();
+        }, 1000);
     }
 
     // Record the connected device's own configured position and place it on the
@@ -4200,20 +4226,14 @@ class MeshCoreApp {
     }
 
     // Warn next to the "Packet position from" setting while packets are being
-    // captured but the chosen source has no fix — they'd silently land off the
-    // 3D map. For the radio's position it also says what is known about its
-    // GPS. Re-evaluated by the 2 s tick (position/collecting changes) and
-    // immediately on a source switch or news about the GPS.
+    // captured but the chosen source has no current position — they'd silently
+    // land off the 3D map. For the radio's position it also says what is known
+    // about its GPS. Re-evaluated by the 2 s tick (position/collecting changes)
+    // and immediately on a source switch or news about the GPS.
     _updateLocSourceWarning() {
         const el = document.getElementById('locSourceWarn');
         if (!el) return;
-        const device = this._locSource === 'device';
-        const { lat, lon } = this._myLocation();
-        const gps = device ? gpsNote(this._gpsStatus()) : null;
-        const note = !this._collecting ? null
-            : (lat == null || lon == null) && !gps?.warn
-                ? { text: '⚠ no position', warn: true, help: device ? 'loc-warn-device' : 'loc-warn-phone' }
-                : gps;
+        const note = this._collecting ? this._positionNote() : null;
         el.classList.toggle('hidden', !note);
         if (note) {
             el.querySelector('.loc-source-text').textContent = note.text;
@@ -4225,12 +4245,23 @@ class MeshCoreApp {
             // text itself is not a tap target.
             el.querySelector('.help-icon')?.setAttribute('data-help', note.help);
             el.title = !note.warn ? ''
-                : 'Packets are being captured WITHOUT a position: '
-                  + (!device ? 'no phone/browser GPS fix (location not enabled, or no fix yet). '
-                    : gps?.warn ? 'the radio\'s GPS has no current fix. '
-                    : 'the connected MeshCore device reports none (no GPS fix, no configured position). ')
-                  + 'They will not appear on the 3D map.';
+                : `Packets are being captured WITHOUT a position: ${note.why}. They will not appear on the 3D map.`;
         }
+    }
+
+    // What to say about the position packets are getting: { text, warn, help,
+    // why }, null = nothing. A `warn` note means that they get none.
+    _positionNote() {
+        const { lat, lon } = this._myLocation();
+        const known = lat != null && lon != null;
+        if (this._locSource === 'device') {
+            const gps = gpsNote(this._gpsStatus());
+            if (gps?.warn) return { ...gps, why: 'the radio\'s GPS has no current fix' };
+            return known ? gps : { text: '⚠ no position', warn: true, help: 'loc-warn-device',
+                why: 'the connected MeshCore device reports none (no GPS fix, no configured position)' };
+        }
+        return known ? null : { text: '⚠ no position', why: 'the 3D map, which finds it, isn\'t available here',
+            ...this.signalMap?.phonePositionNote(), warn: true, help: 'loc-warn-phone' };
     }
 
     // The capture position as { lat, lon } (null fields when unknown), to
@@ -4238,8 +4269,8 @@ class MeshCoreApp {
     // decides WHERE that position comes from (the "Packet position" map
     // setting): the phone/browser GPS watch living in the 3D map, or the
     // position the connected MeshCore device itself reports (kept fresh by
-    // devicePos) — unless the radio's GPS has no current fix: what it reports
-    // then is where it was some time ago.
+    // devicePos). Neither if it is outdated: that is where the phone or the
+    // radio was some time ago.
     _myLocation() {
         const device = this._locSource === 'device';
         const l = !device ? this.signalMap?.currentLocation()
@@ -4267,7 +4298,7 @@ class MeshCoreApp {
         const live = source === 'live' || source === 'debug';  // drives UI/sound/live counters
         const replaying = source === 'replay';
         if (!this._collecting && source === 'live') return;
-        const wasAtBottom = live && this._isAtPageBottom();
+        const wasAtBottom = live && !document.hidden && this._isAtPageBottom();
         this.totalRxCount++;
         if (live) this._unsavedRxCount++;
         const now = opts.timestamp ?? Date.now();
@@ -4350,7 +4381,7 @@ class MeshCoreApp {
         // doesn't rebuild them on every packet and starve the 3D-map frame loop.
         // The cells to flash and a pending "scroll to bottom" are remembered and
         // applied by the coalesced pass.
-        (this._flashPending ??= new Set()).add(hash + '|' + canonicalKey);
+        if (!document.hidden) (this._flashPending ??= new Set()).add(hash + '|' + canonicalKey);
         this._scheduleLiveRender(wasAtBottom);
         this._scheduleChartRender();
         const matchesRepFilter = !this.selection.filterActive || this.selection.matchesFilter(canonicalKey);
@@ -4374,6 +4405,7 @@ class MeshCoreApp {
     // tables on every packet (a busy mesh is many per second) saturates the main
     // thread and makes the 3D map stutter while panning during capture.
     _scheduleLiveRender(wasAtBottom = false) {
+        if (this._skipDrawing()) return;
         if (wasAtBottom) this._pendingScrollBottom = true;
         if (this._liveRenderTimer) return;
         const since = performance.now() - (this._lastLiveRender || 0);
@@ -4480,7 +4512,7 @@ class MeshCoreApp {
     // --- Table rendering ---
 
     _renderMsgTable(flashHash = null) {
-        if (!this.msgTableHead || !this.msgTableBody) return;
+        if (!this.msgTableHead || !this.msgTableBody || this._skipDrawing()) return;
 
         const openDetails = new Map(
             [...this.msgTableBody.querySelectorAll('tr[id^="detail-"]:not(.detail-closing)')]
@@ -6721,7 +6753,7 @@ class MeshCoreApp {
     // --- Repeater log table ---
 
     _renderRepTable() {
-        if (!this.repTableBody) return;
+        if (!this.repTableBody || this._skipDrawing()) return;
         const key = this.repeaterSortKey;
         const dir = this.repeaterSortDir;
         const cutoff = this.windows.displayCutoff();
@@ -8208,7 +8240,6 @@ class MeshCoreApp {
         this._sawRepeaterReply = false;
         this._sawRepeaterRaw = false;
         this._repeaterStockNoticed = false;
-        this._neighborSeen = new Map();
         this._pendingRaw = [];
         this._pendingPosFields = [];
         this._pendingNameQuery = false;
@@ -8299,8 +8330,9 @@ document.addEventListener('visibilitychange', () => {
         // Returned to a session the phone silently dropped in the background?
         // Retry now rather than waiting for the next reconnect tick / BT event.
         monitor?._maybeReconnect?.();
-        // The once-a-second position poll may have stood still meanwhile.
+        // The once-a-second position poll has slowed down meanwhile.
         if (monitor?._deviceRefreshTimer) monitor.devicePos.ask();
+        monitor?._drawAgain?.();
     } else {
         monitor?.releaseWakeLock();
         monitor?._persistOnHide?.();

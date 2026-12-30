@@ -58,11 +58,13 @@
              the radio link (onDestroy), ending a running capture — so every
              config change a user can trigger mid-session is handled in place:
              rotation, dark mode, font size / display size (fontScale, density),
-             language, and plugging in a keyboard. -->
+             bold text (fontWeightAdjustment), language, plugging in a keyboard,
+             and a new wallpaper, which changes the system's colors on Android 12+
+             (assetsPaths). -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize|uiMode|density|fontScale|locale|layoutDirection|keyboard|navigation|touchscreen"
+            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize|uiMode|density|fontScale|locale|layoutDirection|keyboard|navigation|touchscreen|fontWeightAdjustment|colorMode|grammaticalGender|assetsPaths"
             android:launchMode="singleTask">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

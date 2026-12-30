@@ -1905,6 +1905,12 @@ html.light-theme .msg-filter-clear:hover {
     animation: cellFlash 0.8s ease-out forwards;
 }
 
+/* The Android app is not on the screen, but its page is kept running (see
+   native-bridge.js): an animation would go on drawing. */
+html.app-hidden *, html.app-hidden *::before, html.app-hidden *::after {
+    animation-play-state: paused !important;
+}
+
 /* ---- Signal 3D map ---- */
 
 .map-controls {

@@ -68,8 +68,14 @@ class ScreenBridge(private val activity: MainActivity) {
      *  just noise. A later connect starts the service again. */
     @JavascriptInterface
     fun stopCapture() {
-        MeshcoreService.stop(activity.applicationContext)
+        // On the main thread like the start, so that the two can't swap places.
+        main.post { activity.stopCapture() }
     }
+
+    /** Is the page on the screen right now? Changes are announced by
+     *  [JsApi.pageShown]; this is for a page that has just started. */
+    @JavascriptInterface
+    fun isShown(): Boolean = activity.isPageShown
 
     /** The web app's packet-position source. When it geotags packets from the
      *  MeshCore device's own GPS instead of the phone's ("Packet position

@@ -98,7 +98,8 @@ class BleManager(private val context: Context, private val js: JsApi) {
 
     // ---- connection -----------------------------------------------------
 
-    fun connect(reqId: String, address: String) {
+    /** [onScreen]: somebody is looking, so a message on the screen makes sense. */
+    fun connect(reqId: String, address: String, onScreen: Boolean) {
         closeGatt()
         deviceAddress = address
         connectReqId = reqId
@@ -108,7 +109,7 @@ class BleManager(private val context: Context, private val js: JsApi) {
             // callback, leaving the JS promise pending forever. Fail fast and
             // prompt, mirroring the requestDevice ("Connect Bluetooth") path.
             connectReqId = null
-            if (adapter != null) main.post { Toast.makeText(context, "Please turn on Bluetooth", Toast.LENGTH_LONG).show() }
+            if (adapter != null && onScreen) main.post { Toast.makeText(context, "Please turn on Bluetooth", Toast.LENGTH_LONG).show() }
             js.resolve(reqId, false, errJson(BridgeError.INVALID_STATE, "Bluetooth is off"))
             return
         }

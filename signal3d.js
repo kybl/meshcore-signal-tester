@@ -10,6 +10,7 @@ import { MapControls } from './vendor/controls/MapControls.js?v=1';
 import { colsOverlap } from './column-key.js?v=2';
 import { formatWhen } from './time-windows.js?v=3';
 import { lonLatToTile, tileToLatLon } from './geo.js?v=1';
+import { PhonePosition } from './phone-position.js?v=1';
 
 const PLANE_SIZE     = 100;   // world units, longest plane edge
 const MAX_HEIGHT     = 12;    // world units for strongest signal
@@ -50,6 +51,11 @@ const GPS_MIN_SPEED  = 3;    // m/s (~11 km/h) — below this the receiver is tr
 const GPS_NOISE_K    = 1.5;  // a step within this × accuracy is jitter, not real motion
 const GPS_MOVE_STREAK = 3;   // consecutive above-noise steps needed before we trust the velocity (no fling from one-off jitter)
 const GPS_DR_MAX_DT  = 2;    // s — cap on dead-reckon extrapolation time, so a wrong velocity can't fling far
+
+// After an error, ask for the position again this much later. In a browser less
+// and less often: each time may be a request to the browser's location service.
+const WATCH_RETRY_MS     = 30000;
+const WATCH_RETRY_MAX_MS = 600000;
 
 // Mapy.com tile API: path includes tile size (256) before z/x/y.
 // Reference: https://developer.mapy.com/rest-api/maptiles/
@@ -173,7 +179,14 @@ export class Signal3DMap {
         this._pins     = [];   // { lat, lon, name, color }
         this._pinGroups = [];
         this._userLoc      = null;
+        this._phone        = new PhonePosition({   // is _userLoc still where we are?
+            native:  !!window.__MESHCORE_NATIVE__,
+            resting: () => !!window.AndroidGeo?.isResting?.(),
+        });
         this._watchId      = null;
+        this._watchPaused  = false;  // see _pauseOrResumeWatch
+        this._watchRetry   = null;   // timer after an error
+        this._watchErrors  = 0;      // in a row
         this._gpsLast       = null;          // last accepted fix {lat, lon, t, accuracy} — for outlier rejection
         this._gpsVel        = { x: 0, y: 0 };// smoothed velocity estimate (m/s, east/north)
         this._gpsMoveStreak = 0;             // consecutive above-noise steps (gates "moving"/dead-reckon)
@@ -572,8 +585,22 @@ export class Signal3DMap {
     }
 
     _bindButton() {
+        this.btnEl?.addEventListener('click', () => {
+            if (this._watchId != null && this._phone.rough) { window.AndroidGeo?.askPrecise?.(); return; }
+            this._stopWatching();   // a quiet one after an error, still without an answer
+            this.startWatching();
+        });
+        document.addEventListener('visibilitychange', () => {
+            if (window.__MESHCORE_NATIVE__) this._pauseOrResumeWatch();
+            else if (document.hidden) this._phone.lost();   // a hidden page gets no positions
+        });
+    }
+
+    _showLocationButton(text = 'Enable location') {
         if (!this.btnEl) return;
-        this.btnEl.addEventListener('click', () => this.startWatching());
+        this.btnEl.disabled = false;
+        this.btnEl.textContent = text;
+        this.btnEl.classList.remove('hidden');
     }
 
     // Every status message means "phone location isn't available (yet)".
@@ -591,13 +618,25 @@ export class Signal3DMap {
         if (this.statusEl) this.statusEl.classList.add('hidden');
     }
 
-    startWatching() {
+    _stopWatching() {
+        clearTimeout(this._watchRetry);
+        if (this._watchId == null) return;
+        navigator.geolocation.clearWatch(this._watchId);
+        this._watchId = null;
+    }
+
+    // `quiet`: by itself, not because of a tap — without any messages, and
+    // without a permission dialog.
+    startWatching({ quiet = false } = {}) {
         if (!('geolocation' in navigator) || this._watchId != null) return;
-        this._setStatus('Requesting location… (allow in browser if prompted)');
-        if (this.btnEl) this.btnEl.disabled = true;
-        let resolved = false;
-        const failTimer = setTimeout(() => {
-            if (!resolved) {
+        if (this._phoneGpsIdle()) { this._watchPaused = true; return; }
+        if (quiet && window.__MESHCORE_NATIVE__ && !window.AndroidGeo?.hasPermission?.()) return;
+        clearTimeout(this._watchRetry);
+        let failTimer = null;
+        if (!quiet) {
+            this._setStatus('Requesting location… (allow in browser if prompted)');
+            if (this.btnEl) this.btnEl.disabled = true;
+            failTimer = setTimeout(() => {
                 // Don't clear the watch — GPS may just be slow (cold start takes
                 // 1–2 min). The success callback will fire and hide the button
                 // once a fix arrives. Show a context-appropriate message.
@@ -605,19 +644,27 @@ export class Signal3DMap {
                     ? 'Waiting for GPS fix… (cold start may take 1–2 minutes outdoors)'
                     : 'No response from browser — check location permissions or browser shields (e.g. Brave).';
                 this._setStatus(msg);
-            }
-        }, 30000);
+            }, 30000);
+        }
         this._watchId = navigator.geolocation.watchPosition(
             pos => {
-                resolved = true;
                 clearTimeout(failTimer);
-                if (this.btnEl) this.btnEl.classList.add('hidden');
+                this._watchErrors = 0;
                 const { latitude, longitude, accuracy } = pos.coords;
+                if (this._phone.tooRough(accuracy)) {
+                    this._setStatus('This app is allowed only an approximate location, which can be kilometers off.');
+                    this._showLocationButton('Allow precise location');
+                    return;
+                }
+                if (this.btnEl) this.btnEl.classList.add('hidden');
                 // Drop one-off GPS outliers (the ~200 m spikes) before they reach
                 // the marker or get stamped onto packets; a rejected fix returns a
                 // dead-reckoned point (or null to hold) instead of the raw spike.
                 const fix = this._gpsAccept(latitude, longitude, accuracy, pos.timestamp || Date.now());
                 if (!fix) return;
+                // Estimates don't make the position any newer. (The app says when
+                // a position was measured; a browser reports it when it changes.)
+                if (this._gpsReject === 0) this._phone.got(fix, window.__MESHCORE_NATIVE__ ? pos.timestamp : Date.now());
                 this._userLoc = { lat: fix.lat, lon: fix.lon, accuracy: fix.accuracy };
                 this._locationReady();   // swap the status text for the "Center on me" button
                 if (this.emptyEl && !this._rxPoints.length) {
@@ -633,18 +680,41 @@ export class Signal3DMap {
                 if (this._followUser && !this._userDragging && !this._followTargetInDeadZone()) this.flyToUser(450);
             },
             err => {
-                resolved = true;
                 clearTimeout(failTimer);
                 this._setStatus(`Location error: ${err.message}`);
-                if (this.btnEl) { this.btnEl.disabled = false; this.btnEl.classList.remove('hidden'); }
-                // Kill the underlying watch before dropping the id: a transient
-                // error (e.g. timeout) leaves it alive, so a re-tap would
-                // otherwise start a second concurrent watch.
-                if (this._watchId != null) navigator.geolocation.clearWatch(this._watchId);
-                this._watchId = null;
+                this._showLocationButton();
+                // The browser itself goes on watching after most errors — end
+                // that, or a re-tap would start a second concurrent watch.
+                this._stopWatching();
+                this._phone.lost();
+                // Unless it was the permission, it may work again later: location
+                // switched on, the network back (which a browser asks for the
+                // position again only when it sees other WiFi networks).
+                if (err.code === 1) return;
+                const wait = window.__MESHCORE_NATIVE__ ? WATCH_RETRY_MS
+                    : Math.min(WATCH_RETRY_MS * 2 ** this._watchErrors, WATCH_RETRY_MAX_MS);
+                this._watchErrors++;
+                this._watchRetry = setTimeout(() => this.startWatching({ quiet: true }), wait);
             },
-            { enableHighAccuracy: true, maximumAge: 5000, timeout: 30000 }
+            { enableHighAccuracy: true, maximumAge: 5000 }
         );
+    }
+
+    // While the Android app isn't on the screen and packets get their position
+    // from the radio, nobody needs the phone's GPS.
+    _phoneGpsIdle() {
+        return !!window.__MESHCORE_NATIVE__ && document.hidden && this._positionSource === 'device';
+    }
+
+    _pauseOrResumeWatch() {
+        if (this._phoneGpsIdle()) {
+            if (this._watchId == null) return;
+            this._stopWatching();
+            this._watchPaused = true;
+        } else if (this._watchPaused) {
+            this._watchPaused = false;
+            this.startWatching({ quiet: true });
+        }
     }
 
     // Outlier rejection for GPS fixes, with a moving/stationary split:
@@ -663,9 +733,10 @@ export class Signal3DMap {
     // Returns { lat, lon, accuracy } to use, or null to hold the last position.
     _gpsAccept(lat, lon, accuracy, t) {
         const last = this._gpsLast;
-        if (!last) { this._gpsLast = { lat, lon, t, accuracy }; this._gpsVel = { x: 0, y: 0 }; this._gpsMoveStreak = 0; this._gpsReject = 0; return { lat, lon, accuracy }; }
+        // (Also start afresh when the clock was set back: there's no telling the speed.)
+        if (!last || t <= last.t) { this._gpsLast = { lat, lon, t, accuracy }; this._gpsVel = { x: 0, y: 0 }; this._gpsMoveStreak = 0; this._gpsReject = 0; return { lat, lon, accuracy }; }
 
-        const dt = Math.max(0.001, (t - last.t) / 1000);   // seconds since last accepted fix
+        const dt = (t - last.t) / 1000;   // seconds since last accepted fix
         const mPerDegLat = 111320;
         const mPerDegLon = 111320 * Math.cos(last.lat * Math.PI / 180);
         const nx = (lon - last.lon) * mPerDegLon;          // metres moved from last fix
@@ -725,8 +796,15 @@ export class Signal3DMap {
         return { lat, lon, accuracy };
     }
 
+    // Where packets are received now, by the phone's or browser's position;
+    // null when unknown. (The marker and "Center on me" stay at the last known one.)
     currentLocation() {
-        return this._userLoc;
+        return this._phone.isCurrent() ? this._userLoc : null;
+    }
+
+    // Why currentLocation() is null — see PhonePosition.note().
+    phonePositionNote() {
+        return this._phone.note();
     }
 
     // The position "Center on me" and follow mode navigate by, per the
@@ -737,6 +815,7 @@ export class Signal3DMap {
 
     setPositionSource(src) {
         this._positionSource = src === 'device' ? 'device' : 'phone';
+        this._pauseOrResumeWatch();
         this._updateNavUi();
         // Follow mode continues on the NEW target — recenter if it's off-view.
         if (this._followUser && !this._userDragging && !this._followTargetInDeadZone()) this.flyToUser(450);

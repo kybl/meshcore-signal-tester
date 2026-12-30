@@ -1,5 +1,7 @@
 package cz.kyblsoft.meshcore.signaltester
 
+import android.content.Context
+import android.os.PowerManager
 import android.webkit.JavascriptInterface
 
 /**
@@ -26,7 +28,7 @@ class BleBridge(private val activity: MainActivity) {
             activity.ensureConnectPermissions(
                 onDenied = { activity.jsApi.resolve(reqId, false, errJson(BridgeError.SECURITY, "Bluetooth permission not granted")) }
             ) {
-                activity.ble.connect(reqId, deviceId)
+                activity.ble.connect(reqId, deviceId, activity.isPageShown)
             }
         }
     }
@@ -100,7 +102,7 @@ class SerialBridge(private val activity: MainActivity) {
             // (just without GPS) rather than hang or reject.
             activity.ensureConnectPermissions(
                 includeBluetooth = false,
-                onDenied = { MeshcoreService.start(activity); activity.serial.open(reqId, portId, baudRate) }
+                onDenied = { activity.startCapture(); activity.serial.open(reqId, portId, baudRate) }
             ) {
                 activity.serial.open(reqId, portId, baudRate)
             }
@@ -135,7 +137,7 @@ class WifiBridge(private val activity: MainActivity) {
             // TCP works without location, so a denial must still connect.
             activity.ensureConnectPermissions(
                 includeBluetooth = false,
-                onDenied = { MeshcoreService.start(activity); activity.wifi.open(reqId, host, port) }
+                onDenied = { activity.startCapture(); activity.wifi.open(reqId, host, port) }
             ) {
                 activity.wifi.open(reqId, host, port)
             }
@@ -170,14 +172,29 @@ class GeoBridge(private val activity: MainActivity) {
         // connect flow) — without this the very first "Enable location" tap hit
         // a SecurityException and silently failed with "permission denied".
         activity.main.post {
-            activity.ensureLocationPermission { activity.location.start() }
+            activity.ensureLocationPermission { activity.startLocation() }
         }
     }
 
+    /** Only the approximate location is allowed: ask for the precise one. */
+    @JavascriptInterface
+    fun askPrecise() {
+        activity.main.post {
+            activity.askPreciseLocation { activity.startLocation() }
+        }
+    }
+
+    // On the main thread like the start, so that the two can't swap places.
     @JavascriptInterface
     fun stopUpdates() {
-        activity.location.stop()
+        activity.main.post { activity.location.stop() }
     }
+
+    /** Has Android found that the phone has been lying still for a long time
+     *  (Doze)? Up to Android 11 it turns the GPS off then. */
+    @JavascriptInterface
+    fun isResting(): Boolean =
+        (activity.getSystemService(Context.POWER_SERVICE) as PowerManager).isDeviceIdleMode
 
     @JavascriptInterface
     fun getCurrent() {

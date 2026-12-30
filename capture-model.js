@@ -18,7 +18,7 @@
 // The store is injectable (constructor option) so the model is unit-testable in
 // Node without IndexedDB — see test/capture-model.test.js.
 
-import { PacketStore } from './packet-store.js?v=25';
+import { PacketStore } from './packet-store.js?v=26';
 
 export class CaptureModel {
     #recent = new Map();     // hash → packet aggregate (the RAM window)
@@ -151,13 +151,22 @@ export class CaptureModel {
     // Write everything buffered NOW, without awaiting — for the page being
     // hidden or unloaded (pagehide / visibilitychange→hidden). The buffers
     // otherwise sit for up to flushMs (longer under background timer
-    // throttling), and an OS kill of the backgrounded WebView lost them. A
-    // flush() that awaits between stores could be frozen after its first
-    // write; transactions started synchronously here still commit.
+    // throttling), and an OS kill of the backgrounded WebView lost them. Should
+    // it fail, it is left to the next flush, if the page lives to see it.
     persistNow() {
         if (!this.#ready || this.#dead) return;
         if (this.#flushTimer) { clearTimeout(this.#flushTimer); this.#flushTimer = null; }
-        this.#writeBuffers();
+        const hashes = this.#hashBuf; this.#hashBuf = [];
+        const obs    = this.#obsBuf;  this.#obsBuf  = [];
+        const sent   = this.#sentBuf; this.#sentBuf = [];
+        const ep = this.#epoch;
+        if (hashes.length || obs.length || sent.length) this.#dataVer++;
+        this.#store.putNow({ hashes, obs, sent, totals: this.totalsProvider?.() }).then(ok => {
+            if (ok) return;
+            this.#requeue('hash', hashes, ep);
+            this.#requeue('obs', obs, ep);
+            this.#requeue('sent', sent, ep);
+        });
     }
 
     // Flush buffered writes to disk immediately (so a following query sees the

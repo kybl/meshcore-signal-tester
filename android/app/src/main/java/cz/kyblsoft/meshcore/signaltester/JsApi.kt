@@ -74,6 +74,13 @@ class JsApi(webView: WebView) {
         eval("window.__mcLocationPermissionGranted && window.__mcLocationPermissionGranted()")
     }
 
+    /** The page has come onto the screen, or gone from it (screen off, another
+     *  app in front). While capturing, the WebView itself isn't told — see
+     *  [PageFrame]. */
+    fun pageShown(shown: Boolean) {
+        eval("window.__mcPageShown && window.__mcPageShown($shown)")
+    }
+
     /** Deliver a chunk of bytes received from a serial port. */
     fun serialData(portId: String, base64Value: String) {
         eval("window.__mcSerialData(${q(portId)}, ${q(base64Value)})")

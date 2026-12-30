@@ -18,6 +18,7 @@ function stubStore({ openOk = true } = {}) {
         putObs(r)         { calls.push(['putObs', r]);         return Promise.resolve(); },
         putHashesMerge(r) { calls.push(['putHashesMerge', r]); return Promise.resolve(); },
         putSent(r)        { calls.push(['putSent', r]);        return Promise.resolve(); },
+        putNow(all)       { calls.push(['putNow', all]);       return Promise.resolve(true); },
         setKV(k, v)       { calls.push(['setKV', k, v]);       return Promise.resolve(); },
         getKV(k)          { calls.push(['getKV', k]);          return Promise.resolve(null); },
         countHashes(f)    { calls.push(['countHashes', f]);    return Promise.resolve(42); },
@@ -143,14 +144,29 @@ test('persistNow writes buffered data (and totals) immediately, without waiting 
     const m = new CaptureModel({ store, flushMs: 60_000 });
     m.totalsProvider = () => ({ totalRxCount: 3 });
     await m.open('db');
+    const obs = { time: 1, hash: 'h', rawId: '5E' }, hash = { hash: 'h', firstSeen: 1 }, sent = { time: 2 };
+    m.bufferObservation(obs, hash);
+    m.bufferSent(sent);
+    const now = () => store.calls.filter(c => c[0] === 'putNow').map(c => c[1]);
+    assert.equal(now().length, 0, 'still buffered');
+    m.persistNow();
+    assert.deepEqual(now(), [{ hashes: [hash], obs: [obs], sent: [sent], totals: { totalRxCount: 3 } }], 'written synchronously, all at once');
+    m.persistNow();
+    assert.deepEqual(now()[1], { hashes: [], obs: [], sent: [], totals: { totalRxCount: 3 } }, 'nothing left to write the second time');
+});
+
+test('what persistNow fails to write is left to the next flush', async () => {
+    const store = stubStore();
+    store.putNow = () => Promise.resolve(false);   // e.g. a hash that is already on disk
+    const m = new CaptureModel({ store, flushMs: 5 });
+    await m.open('db');
     m.bufferObservation({ time: 1, hash: 'h', rawId: '5E' }, { hash: 'h', firstSeen: 1 });
-    assert.equal(store.calls.filter(c => c[0] === 'putObs').length, 0, 'still buffered');
+    m.bufferSent({ time: 2 });
     m.persistNow();
-    assert.equal(store.calls.filter(c => c[0] === 'putObs').length, 1, 'written synchronously');
-    assert.equal(store.calls.filter(c => c[0] === 'putHashesMerge').length, 1);
-    assert.ok(store.calls.some(c => c[0] === 'setKV' && c[1] === 'totals'));
-    m.persistNow();
-    assert.equal(store.calls.filter(c => c[0] === 'putObs').length, 1, 'nothing left to write the second time');
+    m.bufferObservation({ time: 3, hash: 'h', rawId: '5E' });
+    await tick(30);
+    const wrote = kind => store.calls.filter(c => c[0] === kind).map(c => c[1].map(r => r.time ?? r.hash));
+    assert.deepEqual([wrote('putHashesMerge'), wrote('putObs'), wrote('putSent')], [[['h']], [[1, 3]], [[2]]]);
 });
 
 test('a batch whose write fails (quota) is retried, not lost — and only a few times', async () => {
@@ -189,9 +205,17 @@ test('a failed write that settles after clearAll() is not re-queued', async () =
     const m = new CaptureModel({ store, flushMs: 5 });
     await m.open('db');
     m.bufferObservation({ time: 1, hash: 'a' });
-    m.persistNow();                 // write in flight
+    await tick(15);                 // write in flight
     m.clearAll();                   // user clears meanwhile
     release();                      // …then the write fails
+    await tick(30);
+    assert.equal(store.calls.filter(c => c[0] === 'putObs').length, 1, 'nothing written back');
+
+    store.putNow = () => new Promise(res => { release = () => res(false); });
+    m.bufferObservation({ time: 2, hash: 'b' });
+    m.persistNow();                 // the same with the write of a page being hidden
+    m.clearAll();
+    release();
     await tick(30);
     assert.equal(store.calls.filter(c => c[0] === 'putObs').length, 1, 'nothing written back');
 });

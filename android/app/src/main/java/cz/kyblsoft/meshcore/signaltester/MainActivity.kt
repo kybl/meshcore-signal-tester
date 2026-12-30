@@ -76,7 +76,7 @@ class MainActivity : AppCompatActivity() {
     // Holds the WebView, which fills it edge-to-edge; the system-bar / cutout
     // insets are NOT applied as padding here — they're pushed into the page as
     // CSS variables instead (see the insets listener in onCreate).
-    private lateinit var rootContainer: FrameLayout
+    private lateinit var pageFrame: PageFrame
     lateinit var jsApi: JsApi
         private set
 
@@ -151,7 +151,7 @@ class MainActivity : AppCompatActivity() {
 
     // HTML5 fullscreen (the 3D map "fullscreen" button). When the page calls
     // Element.requestFullscreen(), the WebView routes it through
-    // onShowCustomView; we host that view on top of the window decor.
+    // onShowCustomView; we host that view on top of the WebView.
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
 
@@ -353,8 +353,8 @@ class MainActivity : AppCompatActivity() {
         // the page as CSS variables from the insets listener below, and the
         // stylesheet reads var(--inset-*) with env() as the browser fallback.
         // Status-bar icon colour is driven via ScreenBridge.setLightSystemBars.
-        rootContainer = FrameLayout(this)
-        rootContainer.addView(
+        pageFrame = PageFrame(this) { jsApi.pageShown(it) }
+        pageFrame.addView(
             webView,
             FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
@@ -370,7 +370,7 @@ class MainActivity : AppCompatActivity() {
         // the comment above). Re-fires on rotation and when immersive fullscreen
         // hides the bars (insets collapse to 0 → page fills the whole screen).
         // Not consumed, so a WebView whose env() DOES work stays consistent too.
-        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { _, insets ->
+        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(pageFrame) { _, insets ->
             val bars = insets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
             )
@@ -383,7 +383,7 @@ class MainActivity : AppCompatActivity() {
             pushInsetsToPage()
             insets
         }
-        setContentView(rootContainer)
+        setContentView(pageFrame)
 
         jsApi = JsApi(webView)
         ble = BleManager(applicationContext, jsApi)
@@ -531,7 +531,7 @@ class MainActivity : AppCompatActivity() {
                     .setMessage(message)
                     .setPositiveButton("OK") { _, _ -> result.confirm() }
                     .setNegativeButton("Cancel") { _, _ -> result.cancel() }
-                    .setOnCancelListener { result.cancel() }
+                    .setCancelable(false)   // a tap beside the question is no answer
                     .show()
                 return true
             }
@@ -546,7 +546,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 customView = view
                 customViewCallback = callback
-                (window.decorView as FrameLayout).addView(
+                pageFrame.addView(
                     view,
                     FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -562,7 +562,7 @@ class MainActivity : AppCompatActivity() {
 
             override fun onHideCustomView() {
                 val view = customView ?: return
-                (window.decorView as FrameLayout).removeView(view)
+                pageFrame.removeView(view)
                 customView = null
                 webView.visibility = View.VISIBLE
                 setImmersiveFullscreen(false)
@@ -619,8 +619,8 @@ class MainActivity : AppCompatActivity() {
 
     // Replace a dead WebView with a fresh one and reload the app. Called when
     // the renderer process is gone (see onRenderProcessGone). The page starts
-    // over — in-memory capture from before the crash is lost — but the UI
-    // recovers instead of staying stuck on a blank screen. The managers keep
+    // over, but takes up the stored capture and connects to the radio again
+    // (see _chooseSession and _resumeCapture in app.js). The managers keep
     // their JsApi reference; only its target WebView is rebound.
     private fun recreateWebView() {
         (webView.parent as? ViewGroup)?.removeView(webView)
@@ -628,19 +628,20 @@ class MainActivity : AppCompatActivity() {
         // The rebuilt page starts disconnected and knows nothing of the old
         // page's links: close them (a kept BLE link stops the radio
         // advertising, so it couldn't be found again), and release the
-        // capture service and the keep-screen-on flag, which the new page
-        // re-acquires when it connects.
+        // keep-screen-on flag, which the new page re-acquires when it connects.
+        // The capture goes on, though: once stopped, it couldn't be started
+        // again with the screen off (Android 12+ refuses that). A page that has
+        // nothing to connect to ends it itself.
         try { ble.dropConnection() } catch (_: Exception) {}
         try { serial.dropConnection() } catch (_: Exception) {}
         try { wifi.close() } catch (_: Exception) {}
-        try { MeshcoreService.stop(this) } catch (_: Exception) {}
         window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         // Drop any lingering HTML5-fullscreen overlay left over from the old page,
         // and undo its immersive mode — onHideCustomView never runs for a dead
         // renderer, so the system bars would otherwise stay hidden (and the
         // page insets at 0) in the rebuilt app.
         customView?.let {
-            (window.decorView as FrameLayout).removeView(it)
+            pageFrame.removeView(it)
             setImmersiveFullscreen(false)
         }
         customView = null
@@ -649,7 +650,7 @@ class MainActivity : AppCompatActivity() {
         webView = WebView(this)
         // Re-insert into the edge-to-edge container (fills the window; the page
         // gets the insets as --inset-* CSS variables from the insets listener).
-        rootContainer.addView(
+        pageFrame.addView(
             webView,
             FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
@@ -658,7 +659,7 @@ class MainActivity : AppCompatActivity() {
         jsApi.rebind(webView)
         configureWebView()
         // ?recover=1 tells the page this is a crash rebuild (not a fresh launch),
-        // so it resumes the just-crashed session's data instead of starting clean.
+        // so it resumes the just-crashed session instead of starting clean.
         webView.loadUrl("$appUrl?recover=1")
     }
 
@@ -677,6 +678,25 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    // ---- capture --------------------------------------------------------
+
+    /** Is the page on the screen? (May be called from any thread.) */
+    val isPageShown get() = pageFrame.shown
+
+    // From the first attempt to connect until the page has settled as
+    // disconnected (ScreenBridge.stopCapture), the service keeps the process
+    // running, and the page is kept awake.
+    fun startCapture() {
+        // Refused when the app isn't on the screen and the service isn't running yet.
+        try { MeshcoreService.start(this) } catch (_: IllegalStateException) {}
+        pageFrame.keepAwake = true
+    }
+
+    fun stopCapture() {
+        MeshcoreService.stop(this)
+        pageFrame.keepAwake = false
+    }
+
     // ---- permission gate (called at connect/scan time) ------------------
 
     fun hasLocationPermission(): Boolean = Permissions.hasLocation(this)
@@ -692,26 +712,44 @@ class MainActivity : AppCompatActivity() {
         ))
     }
 
+    // The same button when only the approximate location is allowed.
+    fun askPreciseLocation(onResult: () -> Unit) {
+        val precise = Manifest.permission.ACCESS_FINE_LOCATION
+        if (Permissions.isHeld(this, precise)) { onResult(); return }
+        _onLocationPermResult = {
+            maybePromptAppSettings(listOf(precise))
+            onResult()
+        }
+        requestLocationPerm.launch(arrayOf(precise, Manifest.permission.ACCESS_COARSE_LOCATION))
+    }
+
+    fun startLocation() {
+        location.start()
+        // Allowed only now, with a capture already running: its service must
+        // learn of it, or there are no positions once the app is off the screen.
+        if (hasLocationPermission()) MeshcoreService.locationAllowed(this)
+    }
+
     fun ensureConnectPermissions(
         includeBluetooth: Boolean = true,
+        startsCapture: Boolean = true,
         onDenied: (() -> Unit)? = null,
         onGranted: () -> Unit
     ) {
-        fun missing(perms: List<String>) = perms.filter {
-            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
-        }
+        fun missing(perms: List<String>) = perms.filter { !Permissions.isHeld(this, it) }
         val required = Permissions.requiredToConnect(includeBluetooth)
-        // Optional permissions are each asked for at most once: after a decline
-        // the system either re-prompts on every connect or (once permanently
-        // denied) silently refuses — neither may nag the user or block them.
-        // The page's "no position" note / "Enable location" button covers a
-        // later change of mind.
-        val askOptional = missing(Permissions.optionalForSession(wantsPhoneLocation))
-            .filter { !wasPermissionAsked(it) }
-        val toAsk = (missing(required) + askOptional).distinct()
+        // Optional permissions aren't asked for again once refused: after a
+        // decline the system either re-prompts on every connect or (once
+        // permanently denied) silently refuses — neither may nag the user or
+        // block them. The page's "no position" note / "Enable location" button
+        // covers a later change of mind. One that was allowed "only this time",
+        // or that Android took back after months without use, is asked for again.
+        val optional = Permissions.optionalForSession(wantsPhoneLocation)
+        optional.filter { Permissions.isHeld(this, it) }.forEach { setPermissionRefused(it, false) }
+        val toAsk = (missing(required) + missing(optional).filter { !wasPermissionRefused(it) }).distinct()
 
         val proceed = {
-            MeshcoreService.start(this)
+            if (startsCapture) startCapture()
             if (hasLocationPermission()) jsApi.locationPermissionGranted()
             onGranted()
         }
@@ -725,10 +763,9 @@ class MainActivity : AppCompatActivity() {
         val previous = _onPermsResult
         _onPermsResult = { result ->
             previous?.invoke(result)
-            // Mark only what the system actually answered: an empty result
-            // (request cancelled, e.g. by a configuration change) or a
-            // superseded request must not burn the one-time ask.
-            toAsk.filter { it in result }.forEach { markPermissionAsked(it) }
+            // An empty result (request cancelled, e.g. by a configuration
+            // change) or a superseded request is no refusal.
+            toAsk.filter { result[it] == false }.forEach { setPermissionRefused(it, true) }
             val stillMissing = missing(required)
             if (stillMissing.isEmpty()) {
                 proceed()
@@ -742,16 +779,17 @@ class MainActivity : AppCompatActivity() {
         requestPerms.launch(toAsk.toTypedArray())
     }
 
-    private fun wasPermissionAsked(perm: String) = prefs().getBoolean("asked:$perm", false)
-    private fun markPermissionAsked(perm: String) = prefs().edit().putBoolean("asked:$perm", true).apply()
+    // (Versions 1.3.2–1.3.4 had "asked:" keys, set for allowed ones too.)
+    private fun wasPermissionRefused(perm: String) = prefs().getBoolean("refused:$perm", false)
+    private fun setPermissionRefused(perm: String, refused: Boolean) {
+        if (wasPermissionRefused(perm) != refused) prefs().edit().putBoolean("refused:$perm", refused).apply()
+    }
 
     // After a denial, if every still-missing permission is permanently denied
     // (the system will no longer show a prompt), surface a Toast and open the
     // app's settings screen so the user isn't stuck. Best-effort and defensive.
     private fun maybePromptAppSettings(perms: List<String>) {
-        val stillMissing = perms.filter {
-            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
-        }
+        val stillMissing = perms.filter { !Permissions.isHeld(this, it) }
         if (stillMissing.isEmpty()) return
         val permanentlyDenied = stillMissing.all {
             !ActivityCompat.shouldShowRequestPermissionRationale(this, it)
@@ -772,6 +810,7 @@ class MainActivity : AppCompatActivity() {
         val filter = parseFilters(filtersJson)
         main.post {
             ensureConnectPermissions(
+                startsCapture = false,   // connecting to the picked radio does (BleBridge.connect)
                 onDenied = {
                     jsApi.resolve(reqId, false, errJson(BridgeError.SECURITY, "Bluetooth permission not granted"))
                 }

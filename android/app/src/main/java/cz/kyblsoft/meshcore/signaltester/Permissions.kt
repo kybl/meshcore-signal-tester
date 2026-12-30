@@ -14,11 +14,16 @@ import androidx.core.content.ContextCompat
  */
 object Permissions {
 
+    fun isHeld(context: Context, permission: String): Boolean =
+        ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+
     fun hasLocation(context: Context): Boolean =
-        ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
-            PackageManager.PERMISSION_GRANTED ||
-        ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) ==
-            PackageManager.PERMISSION_GRANTED
+        hasPreciseLocation(context) || isHeld(context, Manifest.permission.ACCESS_COARSE_LOCATION)
+
+    /** Android 12+ lets the user allow only an approximate location: a point up
+     *  to a few km away, renewed every 10 minutes. */
+    fun hasPreciseLocation(context: Context): Boolean =
+        isHeld(context, Manifest.permission.ACCESS_FINE_LOCATION)
 
     /**
      * Permissions WITHOUT which the connection itself cannot work — a denial here

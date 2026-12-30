@@ -57,7 +57,7 @@ export function ps_qy(lat) { return Math.max(0, Math.min(PS_QMAX, Math.round((la
 // Merge two per-hash records for the same hash without regressing either:
 // keep the earliest firstSeen, and the first non-null type/meta (ex wins —
 // it is the older/already-stored side). Exported for tests; used both for
-// intra-batch duplicates and for the disk merge in putHashesMerge.
+// duplicates within a batch and for the disk merge in putHashesMerge.
 export function ps_mergeHashRec(ex, r) {
     return {
         hash: r.hash,
@@ -65,6 +65,16 @@ export function ps_mergeHashRec(ex, r) {
         type: ex.type ?? r.type ?? null,
         meta: ex.meta ?? r.meta ?? null,
     };
+}
+
+// A batch of such records with one for each hash.
+function ps_mergeBatch(records) {
+    const byHash = new Map();
+    for (const r of records) {
+        const ex = byHash.get(r.hash);
+        byHash.set(r.hash, ex ? ps_mergeHashRec(ex, r) : r);
+    }
+    return [...byHash.values()];
 }
 
 export function ps_morton(lat, lon) {
@@ -196,7 +206,7 @@ export class PacketStore {
     _txComplete(tx) {
         return new Promise((resolve, reject) => {
             tx.oncomplete = () => resolve();
-            tx.onerror = () => reject(tx.error);
+            tx.onerror = e => reject(e.target.error ?? tx.error);   // (a request's: the transaction has none yet)
             tx.onabort = () => reject(tx.error);
         });
     }
@@ -253,13 +263,15 @@ export class PacketStore {
      *  returned objects.) */
     async putObs(records) {
         if (!records || !records.length) return [];
-        const ok = await this._write('obs', os => {
-            for (const r of records) {
-                if (r.mz == null && r.lat != null && r.lon != null) r.mz = ps_morton(r.lat, r.lon);
-                os.add(r);
-            }
-        });
+        const ok = await this._write('obs', os => this._addObs(os, records));
         return ok ? records : [];
+    }
+
+    _addObs(os, records) {
+        for (const r of records) {
+            if (r.mz == null && r.lat != null && r.lon != null) r.mz = ps_morton(r.lat, r.lon);
+            os.add(r);
+        }
     }
 
     /** Store the path-invariant per-hash payload once: {hash, firstSeen, type, meta}.
@@ -288,18 +300,14 @@ export class PacketStore {
      *  packet to the top of the time-sorted table) and null out its type/meta. */
     async putHashesMerge(records) {
         if (!records || !records.length) return true;
-        // Merge intra-batch duplicates in memory FIRST. The per-record get()
+        // Merge duplicates within the batch in memory FIRST. The per-record get()
         // below is queued before any put() runs, so it always reads the
         // pre-transaction state — two records with the same hash in one batch
         // would each merge against disk only, and the later put would clobber
         // the earlier record's contribution.
-        const byHash = new Map();
-        for (const r of records) {
-            const ex = byHash.get(r.hash);
-            byHash.set(r.hash, ex ? ps_mergeHashRec(ex, r) : r);
-        }
+        const merged = ps_mergeBatch(records);
         return this._write('hashes', os => {
-            for (const r of byHash.values()) {
+            for (const r of merged) {
                 const g = os.get(r.hash);
                 g.onsuccess = () => {
                     const ex = g.result;
@@ -307,6 +315,28 @@ export class PacketStore {
                 };
             }
         });
+    }
+
+    /** Everything still unwritten, at once — for a page that may be about to go.
+     *  Such a page gets no more answers from the database, and a transaction
+     *  that needs one to be finished is rolled back. So this one is committed
+     *  right away. That leaves no time to ask for a hash that may already be on
+     *  disk (see putHashesMerge); if one is, all of it fails. True on commit. */
+    async putNow({ hashes, obs, sent, totals }) {
+        if (!this.db) return false;
+        try {
+            const tx = this.db.transaction(['hashes', 'obs', 'sent', 'kv'], 'readwrite');
+            for (const r of ps_mergeBatch(hashes)) tx.objectStore('hashes').add(r);
+            this._addObs(tx.objectStore('obs'), obs);
+            for (const r of sent) tx.objectStore('sent').add(r);
+            if (totals) tx.objectStore('kv').put({ k: 'totals', v: totals });
+            tx.commit?.();
+            await this._txComplete(tx);
+            return true;
+        } catch (e) {
+            if (e?.name !== 'ConstraintError') this._onWriteError(e);
+            return false;
+        }
     }
 
     async getHash(hash) {

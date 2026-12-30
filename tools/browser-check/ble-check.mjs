@@ -311,11 +311,16 @@ async function androidApp({ page, radio }) {
             if (name === 'disconnect') window.__linked = false;
             window.__native(name, ...args);
         };
-        // The service that keeps the app alive in the background, with its notification.
-        window.AndroidScreen = { stopCapture() { window.__capturing = false; } };
+        // The service that keeps the app alive in the background, with its
+        // notification, and whether the app is on the screen.
+        window.__onScreen ??= true;
+        window.AndroidScreen = { stopCapture() { window.__capturing = false; }, isShown: () => window.__onScreen };
     }, Object.keys(native));
     return {
         send,
+        // While a capture runs, the WebView doesn't learn that the screen is
+        // off: only the page is told (PageFrame.kt).
+        screen: on => page.evaluate(on => { window.__onScreen = on; window.__mcPageShown?.(on); }, on),
         choose() {},   // the native side has a picker of its own
         offered: () => [],
         drop,
@@ -331,6 +336,10 @@ async function world(radio, fn, { source = null, nearby = [], android = false } 
     try {
         const ctx = await browser.newContext();
         const page = await ctx.newPage();
+        // (By itself, Playwright would look again with each animation frame. A
+        // hidden page gets none.)
+        const wait = page.waitForFunction.bind(page);
+        page.waitForFunction = (fn, arg, opts) => wait(fn, arg, { polling: 50, ...opts });
         const dialogs = [], errors = [];
         page.on('dialog', d => { dialogs.push(d.message()); d.accept().catch(() => {}); });
         page.on('pageerror', e => errors.push(e.message));
@@ -341,6 +350,7 @@ async function world(radio, fn, { source = null, nearby = [], android = false } 
             page, radio, dialogs, errors,
             offered: air.offered,
             drop: air.drop,
+            screen: air.screen,
             async open() {
                 await page.goto(base, { waitUntil: 'load' });
                 await w.ready();
@@ -675,6 +685,66 @@ const scenarios = {
             check('an ESP32 or a Pico W connects, too', await w.connect() && await w.contacts(), await w.status());
             check('…writes go with acknowledgement', acks(w) === 'true', acks(w));
             check('no errors', !w.errors.length && !w.dialogs.length, [...w.errors, ...w.dialogs].join(' | '));
+        }, { android: true, source: 'device' });
+    },
+
+    async 'the Android app with the screen off'(check) {
+        await world(new Radio(), async w => {
+            const on = (fn, ...args) => w.page.evaluate(fn, ...args);
+            const rows = () => on(() => document.querySelectorAll('#msgTableBody tr[id^="row-"]').length);
+            const total = () => w.page.textContent('#totalRx');
+            const stored = () => on(async () => {
+                const db = await new Promise(r => { const q = indexedDB.open('meshcore-capture-' + window.__mcApp._tabId); q.onsuccess = () => r(q.result); });
+                const n = await new Promise(r => { const q = db.transaction('obs').objectStore('obs').count(); q.onsuccess = () => r(q.result); });
+                db.close();
+                return n;
+            });
+            await w.connect(); await w.settled();
+            await w.packet(); await sleep(400);
+            await on(() => {
+                window.__mcApp._autoReconnect = true;
+                window.__seen = []; window.__frames = [];
+                document.addEventListener('visibilitychange', () => window.__seen.push(document.visibilityState));
+            });
+            await w.screen(false);
+            check('screen off: the page knows, and gets one event', await on(() => document.hidden && document.visibilityState === 'hidden' && window.__seen.join() === 'hidden'), await on(() => window.__seen.join()));
+            await on(() => {
+                requestAnimationFrame(() => window.__frames.push('one'));
+                cancelAnimationFrame(requestAnimationFrame(() => window.__frames.push('canceled')));
+                window.__late = requestAnimationFrame(() => window.__frames.push('canceled later'));
+                document.body.insertAdjacentHTML('beforeend', '<div class="loading-spinner" id="__spinner"></div>');
+            });
+            const t = Date.now(), asked = w.radio.count('write', 1);
+            for (let i = 0; i < 3; i++) await w.packet();
+            check('…packets are taken in', await w.got() === 4, `${await w.got()}`);
+            await sleep(Math.max(0, t + 5500 - Date.now()));
+            check('…and saved', await stored() === 4, `${await stored()} saved`);
+            check('…but nothing is drawn', await rows() === 1 && await total() === '1' && await on(() => window.__frames.length === 0
+                && getComputedStyle(document.getElementById('__spinner')).animationPlayState === 'paused'), `${await rows()} rows, total ${await total()}, frames ${await on(() => window.__frames.join())}`);
+            const polls = w.radio.count('write', 1) - asked;
+            check('…and the radio is asked for its position less often', polls >= 1 && polls <= 4, `${polls}× in ${Date.now() - t} ms, with 3 packets`);
+            await w.drop();
+            check('…a lost connection comes back', await w.connected(9000) && await w.contacts(), await w.status());
+            const n = await w.got(), p = await w.packet();
+            check('…with packets and their position', await w.got() === n + 1 && p.lat === 50.1, JSON.stringify(p));
+            check('…without anything drawn', await rows() === 1 && await on(() => window.__frames.length === 0 && window.__seen.join() === 'hidden'), `${await rows()} rows`);
+
+            await on(() => { window.__mcPageShown?.(true); cancelAnimationFrame(window.__late); });
+            await sleep(600);
+            check('screen on: everything is there', await rows() === 5 && await total() === '5', `${await rows()} rows, total ${await total()}`);
+            check('…the frames asked for have come, without the canceled ones', await on(() => window.__frames.join() === 'one' && window.__seen.join() === 'hidden,visible'), await on(() => `${window.__frames.join()} | ${window.__seen.join()}`));
+            check('…and animations go on', await on(() => getComputedStyle(document.getElementById('__spinner')).animationPlayState === 'running'));
+
+            // A page that starts with the screen off (Android has rebuilt it),
+            // right after a packet.
+            await w.disconnect();
+            await w.page.addInitScript(() => { window.__onScreen = false; });
+            await w.page.reload({ waitUntil: 'load' }); await w.ready(); await sleep(1500);
+            check('a page started with the screen off knows it, too', await on(() => document.hidden) && await rows() === 0, `${await rows()} rows`);
+            await w.screen(true); await sleep(600);
+            check('…and shows its data once it is on', await rows() === 5, `${await rows()} rows`);
+            // (an empty message: the browser asks whether to leave the page)
+            check('no errors', !w.errors.length && !w.dialogs.some(d => d && !/^Load previously captured data/.test(d)), [...w.errors, ...w.dialogs].join(' | '));
         }, { android: true, source: 'device' });
     },
 

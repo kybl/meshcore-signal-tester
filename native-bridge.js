@@ -18,6 +18,61 @@
     if (typeof window.AndroidBle === 'undefined') return;
     window.__MESHCORE_NATIVE__ = true;
 
+    // ---- on the screen or not --------------------------------------------
+    // While a capture runs, the host lets the WebView believe that its window
+    // is visible even with the screen off or another app in front: a WebView
+    // that knows better slows the page's timers down and stops the page within
+    // minutes (see PageFrame.kt). The page itself has to know, to save its data
+    // and to stop drawing. So here it is the host that says whether the page is
+    // hidden, and animation frames wait meanwhile, as they do in any hidden page.
+    if (window.AndroidScreen && window.AndroidScreen.isShown) {
+        var shown = !!window.AndroidScreen.isShown();
+        var waiting = new Map();   // asked for while hidden: our id -> callback…
+        var started = new Map();   // …and once shown again: our id -> the real id
+        var frameSeq = 0;
+        var realRequest = window.requestAnimationFrame.bind(window);
+        var realCancel = window.cancelAnimationFrame.bind(window);
+
+        Object.defineProperty(document, 'hidden', {
+            configurable: true, enumerable: true, get: function () { return !shown; }
+        });
+        Object.defineProperty(document, 'visibilityState', {
+            configurable: true, enumerable: true, get: function () { return shown ? 'visible' : 'hidden'; }
+        });
+        window.requestAnimationFrame = function (cb) {
+            if (shown) return realRequest(cb);
+            waiting.set(--frameSeq, cb);   // negative, so it can't be a real id
+            return frameSeq;
+        };
+        window.cancelAnimationFrame = function (id) {
+            if (waiting.delete(id)) return;
+            realCancel(started.has(id) ? started.get(id) : id);
+            started.delete(id);
+        };
+
+        // The WebView's own event doesn't count: it doesn't come while a
+        // capture runs, and comes in addition to ours otherwise.
+        window.addEventListener('visibilitychange', function (e) {
+            if (e.isTrusted) e.stopImmediatePropagation();
+        }, true);
+
+        var applyShown = function () {
+            document.documentElement.classList.toggle('app-hidden', !shown);   // stops CSS animations
+        };
+        applyShown();
+        window.__mcPageShown = function (now) {
+            if (shown === now) return;
+            shown = now;
+            applyShown();
+            document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
+            if (!shown) return;
+            waiting.forEach(function (cb, id) {
+                started.set(id, realRequest(function (t) { started.delete(id); cb(t); }));
+            });
+            waiting.clear();
+        };
+    }
+
     // ---- external links -> system browser --------------------------------
     // Inside the WebView a normal link navigation would unload the single-page
     // app (tripping the "leave page?" capture guard) or silently fail for

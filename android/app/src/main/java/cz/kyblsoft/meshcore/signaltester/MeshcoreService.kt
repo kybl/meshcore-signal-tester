@@ -28,15 +28,12 @@ class MeshcoreService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
 
-    // Whether the running foreground-service type set already includes
-    // `location`. See onStartCommand for why this matters.
-    private var fgHasLocation = false
-
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         running = true
+        fgHasLocation = false
         startAsForeground()
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "meshcore:capture").apply {
@@ -121,6 +118,17 @@ class MeshcoreService : Service() {
         // updateStatus() and the service both see a consistent value.
         @Volatile private var statusText: String? = null
         @Volatile private var running = false
+
+        // Whether the running foreground-service type set already includes
+        // `location`. See onStartCommand for why this matters.
+        private var fgHasLocation = false
+
+        /** The location permission is held. If the service was started without
+         *  it, start it again, for onStartCommand to add the type. */
+        fun locationAllowed(context: Context) {
+            if (!running || fgHasLocation) return
+            try { start(context) } catch (_: IllegalStateException) {}
+        }
 
         fun start(context: Context) {
             val intent = Intent(context, MeshcoreService::class.java)
