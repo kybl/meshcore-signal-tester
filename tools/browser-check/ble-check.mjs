@@ -75,11 +75,15 @@ class Radio {
         this.dropsUnacked = false;  // ignores the other kind (Pico W)
         this.pin = 0;               // an ESP32 not paired yet: how long the user takes to enter the PIN (ms)
         this.linkUp = null;         // a promise the connection waits for
+        this.pickMs = 0;            // how long the user takes to pick it from the list; null: closes the list (Android app)
         Object.assign(this, opts);
         this.log = [];              // { t, op: 'subscribe' | 'unsubscribe' | 'write', data, ack }
         this.subscribed = false;    // survives the connection, as on a paired radio
         this.stored = 0;            // changes of `subscribed`: each is a write to an nRF52's settings
     }
+    // Does this frame make it restart? Then it is gone at once: it neither
+    // acknowledges the frame nor closes the link.
+    restartsOn(data) { return data[0] === 19 || (data[0] === 66 && data.subarray(1).toString() === 'reboot'); }
     // The reply to a frame from the app, sent by way of `send`.
     async answer(data, send) {
         for (const frame of this.replies(data)) {
@@ -93,7 +97,7 @@ class Radio {
 
     replies(data) {
         if (this.ignore > 0) { this.ignore--; return []; }
-        if (this.deafTo?.(data)) return [];
+        if (this.deafTo?.(data) || this.restartsOn(data)) return [];
         // As in the firmware, the greeting breaks off a contact list under way.
         if (data[0] === 1) this.listing = null;
         switch (data[0]) {
@@ -122,7 +126,9 @@ class Radio {
             if (this.listing !== me) return;
             yield [3, ...Array(31).fill(9), i, 2, 0, 0, ...Array(64).fill(0), ...text(`node${i}`.padEnd(32, '\0')), ...le32(100), ...le32(50e6), ...le32(14e6), ...le32(1)];
         }
-        if (this.listing === me) yield [4, ...le32(1)];
+        if (this.listing !== me) return;
+        this.listedAt = Date.now();
+        yield [4, ...le32(1)];
     }
 }
 
@@ -203,7 +209,7 @@ async function webBluetooth({ browser, ctx, page, radio, nearby }) {
         // On Windows and Android it refuses a write while another one is
         // under way. (The emulation is done at once with a write without
         // response, so we make it take its time.)
-        window.__writing = false;
+        window.__writing = null;     // the command of the one under way
         window.__overlaps = [];
         window.__refuse = null;      // (frame) => boolean, to refuse one on purpose
         for (const name of ['writeValueWithoutResponse', 'writeValueWithResponse']) {
@@ -211,11 +217,11 @@ async function webBluetooth({ browser, ctx, page, radio, nearby }) {
             proto[name] = async function (data) {
                 if (window.__writing) window.__overlaps.push(data[0]);
                 if (window.__writing || window.__refuse?.(data)) throw new DOMException('GATT operation already in progress.', 'NetworkError');
-                window.__writing = true;
+                window.__writing = data[0];
                 try {
                     if (name === 'writeValueWithoutResponse') await new Promise(r => setTimeout(r, writeMs));
                     return await write.call(this, data);
-                } finally { window.__writing = false; }
+                } finally { window.__writing = null; }
             };
         }
     }, radio.writeMs);
@@ -252,38 +258,50 @@ async function webBluetooth({ browser, ctx, page, radio, nearby }) {
 async function androidApp({ page, radio }) {
     const js = (name, ...args) => page.evaluate(([name, args]) => window[name](...args), [name, args]).catch(() => {});
     const done = (id, data = null) => js('__mcBleResolve', id, true, data && JSON.stringify(data));
+    const fail = (id, name, message) => js('__mcBleResolve', id, false, JSON.stringify({ name, message }));
     let link = null, listening = false, queue = Promise.resolve();
     const send = async frame => { if (listening) await js('__mcBleNotify', radio.address, NUS, TX, Buffer.from(frame).toString('base64')); };
-    // One operation at a time. Those still waiting when the link ends fail.
+    // One operation at a time. When the link ends, the one under way fails, and
+    // so do those still waiting.
     const operation = (id, run) => {
         const on = link;
         queue = queue.then(async () => {
-            if (on && on === link) { await run(); await done(id); }
-            else await js('__mcBleResolve', id, false, '{"name":"NetworkError","message":"disconnected"}');
+            const ok = on && on === link && await Promise.race([run().then(() => true), on.over]);
+            await (ok ? done(id) : fail(id, 'NetworkError', 'disconnected'));
         });
     };
-    const end = async () => { link = null; listening = false; await js('__mcBleDisconnected', radio.address); };
+    const end = async () => { link?.end(false); link = null; listening = false; await js('__mcBleDisconnected', radio.address); };
+    const drop = async () => { await page.evaluate(() => { window.__linked = false; }); await end(); };
     const native = {
-        requestDevice: id => done(id, { id: radio.address, name: radio.name }),
-        getDevices: id => done(id, []),
+        async requestDevice(id) {
+            if (radio.pickMs == null) return fail(id, 'NotFoundError', 'cancelled');
+            await sleep(radio.pickMs);
+            await done(id, { id: radio.address, name: radio.name });
+        },
+        getDevices: id => done(id, [{ id: radio.address, name: radio.name }]),
         async connect(id) {
-            link = {};
-            await page.evaluate(() => { window.__linked = true; });
+            let over;
+            link = { over: new Promise(r => { over = r; }), end: over };
+            await page.evaluate(() => { window.__linked = window.__capturing = true; });
             // Android's PROPERTY_ constants: READ 2, WRITE_NO_RESPONSE 4, WRITE 8, NOTIFY 16
             await done(id, { services: { [NUS]: radio.ackOnly ? { [RX]: 8, [TX]: 18 } : { [RX]: 12, [TX]: 16 } } });
         },
         disconnect: end,
-        startNotifications: id => operation(id, () => {
+        startNotifications: id => operation(id, async () => {
             radio.log.push({ t: Date.now(), op: 'subscribe', data: Buffer.alloc(0) });
             radio.subscribe(true);
             listening = true;
         }),
-        stopNotifications: id => operation(id, () => { listening = false; }),   // (the radio isn't told)
+        stopNotifications: id => operation(id, async () => { listening = false; }),   // (the radio isn't told)
         write: (id, device, service, characteristic, b64, ack) => operation(id, async () => {
-            const data = Buffer.from(b64, 'base64');
+            const data = Buffer.from(b64, 'base64'), on = link;
             radio.log.push({ t: Date.now(), op: 'write', data, ack });
             await sleep(radio.writeMs);
-            if (ack || !radio.dropsUnacked) radio.answer(data, send);
+            if (radio.restartsOn(data)) {
+                listening = false;
+                setTimeout(() => { if (link === on) drop().catch(() => {}); }, 5000);   // until then the phone thinks it's still there
+                if (ack) await on.over;
+            } else if (ack || !radio.dropsUnacked) radio.answer(data, send);
         }),
     };
     await page.exposeFunction('__native', (name, ...args) => native[name]?.(...args));
@@ -293,12 +311,14 @@ async function androidApp({ page, radio }) {
             if (name === 'disconnect') window.__linked = false;
             window.__native(name, ...args);
         };
+        // The service that keeps the app alive in the background, with its notification.
+        window.AndroidScreen = { stopCapture() { window.__capturing = false; } };
     }, Object.keys(native));
     return {
         send,
         choose() {},   // the native side has a picker of its own
         offered: () => [],
-        async drop() { await page.evaluate(() => { window.__linked = false; }); await end(); },
+        drop,
     };
 }
 
@@ -339,7 +359,8 @@ async function world(radio, fn, { source = null, nearby = [], android = false } 
             pick(address = radio.address) { air.choose(address); return page.click('#connectBtn', { timeout: 3000 }); },
             status: () => page.textContent('#statusText'),
             connected: (timeout = 4000) => page.waitForFunction(() => /^Connected \(/.test(document.getElementById('statusText').textContent), null, { timeout }).then(() => true, () => false),
-            unanswered: (timeout = 8000) => page.waitForFunction(() => document.getElementById('statusText').textContent === 'Connected, no answer yet', null, { timeout }).then(() => true, () => false),
+            says: (text, timeout = 3000) => page.waitForFunction(t => document.getElementById('statusText').textContent === t, text, { timeout }).then(() => true, () => false),
+            unanswered: () => w.says('Connected, no answer yet', 8000),
             disconnected: (timeout = 4000) => page.waitForFunction(() => /^Disconnected/.test(document.getElementById('statusText').textContent), null, { timeout }).then(() => true, () => false),
             async connect() { await w.pick(); return w.connected(); },
             // "Disconnect", or "Cancel" while connecting
@@ -347,8 +368,10 @@ async function world(radio, fn, { source = null, nearby = [], android = false } 
                 await page.click(await page.isVisible('#disconnectBtn') ? '#disconnectBtn' : '#connectBtn', { timeout: 3000 });
                 return w.disconnected();
             },
-            // The firmware is known, i.e. everything asked after connecting has been answered.
-            settled: () => page.waitForFunction(() => window.__mcApp._fwVer != null, null, { timeout: 4000 }).then(() => sleep(900)),
+            // Everything asked after connecting has been answered.
+            settled: () => page.waitForFunction(() => window.__mcApp._fwVer != null && window.__mcApp._contactsSynced && !window.__mcApp._contactsFetchActive, null, { timeout: 4000 }).then(() => sleep(900)),
+            alarm: () => page.isVisible('#disconnectAlarm'),
+            restart: () => page.click('#restartCompanionBtn', { timeout: 3000 }),
             // The contact list has been read to its end.
             contacts: (timeout = 4000) => page.waitForFunction(() => window.__mcApp._contactsSynced && !window.__mcApp._contactsFetchActive
                 && document.getElementById('contactsLoadingMsg')?.style.display === 'none', null, { timeout }).then(() => true, () => false),
@@ -406,6 +429,7 @@ async function threeTimes(w, between = () => {}) {
 // must not get them.
 async function dropAndReconnect(w, check) {
     const first = await w.connect() && await w.contacts();
+    await w.settled();
     await w.page.evaluate(() => { for (let i = 0; i < 4; i++) window.__mcApp._companionCli1('get name'); });
     await w.drop();
     const from = w.radio.commands().length, down = await w.disconnected();
@@ -413,9 +437,26 @@ async function dropAndReconnect(w, check) {
     const again = await w.connect();
     check('the drop is noticed and the next connection works', first && down && again, [first, down, again].join());
     await w.settled();
-    check('…knowing the firmware again', await w.page.isVisible('#cliInput'));
+    check('…knowing the firmware again and asking for the RX gain', await w.page.isVisible('#cliInput') && w.radio.commands().slice(from).includes('get radio.rxgain'), w.radio.commands().slice(from).join());
     check('…and without commands meant for the last one', !w.radio.commands().slice(from).includes('get name'), w.radio.commands().slice(from).join());
 }
+
+// The radio restarts, and the app gets back to it by itself (Android app).
+async function restarted(w, check) {
+    await w.connect(); await w.settled();
+    const t = Date.now();
+    await w.restart();
+    check('Restart: the page says so at once', await w.says('Restarting device…', 400), await w.status());
+    const back = await w.connected(9000);
+    check('…and is connected again within 9 s', back && await w.contacts(), `${await w.status()} after ${Date.now() - t} ms`);
+    const n = await w.got();
+    await w.packet();
+    check('…a packet counts once', await w.got() === n + 1, `${await w.got() - n}×`);
+    check('…no alarm, no errors', !await w.alarm() && !w.errors.length && w.dialogs.length === 1, [...w.errors, ...w.dialogs].join(' | '));
+}
+
+// The commands the radio got.
+const sent = w => w.radio.log.filter(e => e.op === 'write').map(e => e.data[0]).join();
 
 // The kinds of writes the radio got: 'false' without response, 'true' with.
 const acks = w => [...new Set(w.radio.log.filter(e => e.op === 'write').map(e => e.ack))].join();
@@ -483,7 +524,7 @@ const scenarios = {
             check('it connects and reads the contacts', ok && w.radio.count('write', 4) === 1, `asked ${w.radio.count('write', 4)}×, ${await w.page.textContent('#contactsLoadingMsg')}`);
             await w.settled();
             // With the position from the radio there is a question every second.
-            await w.page.waitForFunction(() => window.__writing, null, { polling: 5, timeout: 4000 });
+            await w.page.waitForFunction(() => window.__writing === 1, null, { polling: 5, timeout: 4000 });
             await w.page.click('#discoverBtn');
             await sleep(1500);
             check('Discover nodes gets through, too', w.radio.count('write', 0x37) === 1, w.radio.log.slice(-6).map(e => e.data[0]).join());
@@ -504,6 +545,25 @@ const scenarios = {
             check('it is read at the first go', ok && n === 120 && w.radio.count('write', 4) === 1, `${n} contacts, asked ${w.radio.count('write', 4)}×`);
             check('…and a packet isn\'t held up by it', p?.lat === 50.1 && p.waited < 500, JSON.stringify(p));
         }, { source: 'device' });
+        // Packets count from the start, so the age of the position should be known by then.
+        await world(new Radio({ contacts: 120, gps: '> on, active, no fix, continuous' }), async w => {
+            await w.connect();
+            const p = await w.packet(), early = !await w.page.evaluate(() => window.__mcApp._contactsSynced);
+            check('…nor does it get an old position while the list is coming in', early && p?.lat === null, `${early ? '' : 'too late, '}${JSON.stringify(p)}`);
+            check('…and the page says why', await w.waitNote('⚠ no GPS fix'), await w.note());
+            check('…asking for each thing once', await w.contacts(9000) && [4, 20, 22].every(c => w.radio.count('write', c) === 1), sent(w));
+            await sleep(500);
+            const from = w.radio.log.find(e => e.data[0] === 4).t, during = w.radio.log.filter(e => e.t > from && e.t < w.radio.listedAt).map(e => e.data[0]);
+            check('…and for nothing else while the list is coming in', !during.length, `${during} within ${w.radio.listedAt - from} ms`);
+        }, { source: 'device' });
+        await world(new Radio({ deafTo: d => d[0] === 22 }), async w => {
+            const t = Date.now();
+            check('a radio that doesn\'t tell its firmware connects, too', await w.connect() && await w.contacts() && Date.now() - t < 4000, `${await w.status()} after ${Date.now() - t} ms`);
+        }, { source: 'device' });
+        await world(new Radio(), async w => {
+            await w.connect(); await w.settled();
+            check('with the position from the phone, the list comes first', /^1,20,4,22/.test(sent(w)), sent(w));
+        });
     },
 
     async 'cancelled, and connected again before the first attempt is over'(check) {
@@ -539,7 +599,7 @@ const scenarios = {
             await w.pick();
             for (let i = 0; i < 400 && !w.radio.count('write', 4); i++) await sleep(10);
             await w.disconnect();
-            await sleep(300);
+            await sleep(1000);   // (by then the browser has given up on the write)
             check('cancelled while asking for the contacts: no error is left behind', w.radio.count('write', 4) === 1 && !/failed/.test(await w.page.textContent('#contactsLoadingMsg')),
                 await w.page.textContent('#contactsLoadingMsg'));
         });
@@ -555,7 +615,7 @@ const scenarios = {
             check('…and gets nothing but the greeting, every 5 s', w.radio.count('write', 1) === 3 && w.radio.count('write') === 3 && w.radio.count('unsubscribe') === 1,
                 w.radio.log.map(e => e.op === 'write' ? e.data[0] : e.op).join());
             await w.drop();
-            check('losing it raises no alarm', await w.disconnected() && !await w.page.isVisible('#disconnectAlarm'));
+            check('losing it raises no alarm', await w.disconnected() && !await w.alarm());
             check('no errors', !w.errors.length && !w.dialogs.length, [...w.errors, ...w.dialogs].join(' | '));
         });
     },
@@ -616,6 +676,70 @@ const scenarios = {
             check('…writes go with acknowledgement', acks(w) === 'true', acks(w));
             check('no errors', !w.errors.length && !w.dialogs.length, [...w.errors, ...w.dialogs].join(' | '));
         }, { android: true, source: 'device' });
+    },
+
+    async 'restarting an nRF52'(check) {
+        await world(new Radio(), async w => {
+            await restarted(w, check);
+            // The user is impatient and picks it from the list, which takes so
+            // long that the app would have been back by itself.
+            await w.restart();
+            await sleep(1500);
+            w.radio.pickMs = 5000;
+            const lists = w.radio.count('write', 4);
+            await w.pick();
+            await sleep(5500);
+            const ok = await w.connected() && await w.contacts();
+            let n = await w.got();
+            await w.packet();
+            check('picked from the list meanwhile, a packet still counts once', ok && await w.got() === n + 1, `connected ${ok}, counted ${await w.got() - n}×`);
+            check('…and there was no second connection behind the list', w.radio.count('write', 4) === lists + 1, `${w.radio.count('write', 4) - lists} contact lists`);
+            // Should two attempts ever meet all the same, the later one takes over.
+            await w.page.evaluate(() => window.__mcApp.connectToDevice(window.__mcApp.device));
+            n = await w.got();
+            await w.packet();
+            check('…even then it would count once', await w.connected() && await w.got() === n + 1, `counted ${await w.got() - n}×`);
+        }, { android: true });
+    },
+
+    // It resets before it can acknowledge the command.
+    async 'restarting an ESP32'(check) {
+        await world(new Radio({ ackOnly: true }), w => restarted(w, check), { android: true });
+        await world(new Radio({ ackOnly: true }), async w => {
+            const quiet = async ms => { const n = w.radio.log.length; await sleep(ms); return await w.status() === 'Disconnected' && w.radio.log.length === n; };
+            await w.connect(); await w.settled();
+            await w.restart();
+            await sleep(300);
+            check('Disconnect pressed meanwhile: it stays disconnected', await w.disconnect() && await quiet(6500), await w.status());
+            await w.connect(); await w.settled();
+            await w.restart();
+            await w.says('Restarting device…');
+            await sleep(2000);
+            await w.page.click('#connectWifiBtn', { timeout: 3000 });
+            check('another way to connect tried in vain: the page doesn\'t go on saying that it restarts', await w.status() === 'Disconnected', await w.status());
+            w.radio.pickMs = null;
+            await w.pick();
+            check('the list opened and closed again: it stays disconnected', await quiet(5000), await w.status());
+            check('…and nothing goes on in the background', await w.page.evaluate(() => window.__capturing) === false);
+        }, { android: true });
+    },
+
+    // Without getDevices(), which is the default, a page can't get back to a
+    // Bluetooth device by itself.
+    async 'restart and link loss in a desktop browser'(check) {
+        await world(new Radio(), async w => {
+            const text = 'Device restarting — connect again when it is back';
+            await w.connect(); await w.settled();
+            await w.restart();
+            const told = await w.says(text);
+            await sleep(5500);
+            check('after a restart it asks to connect again', told && await w.status() === text && !await w.alarm(), `${await w.status()}, alarm ${await w.alarm()}`);
+            check('…as the question before it says', /connect again/.test(w.dialogs[0]) && !/automatically/.test(w.dialogs[0]), w.dialogs[0]);
+            await w.page.evaluate(() => { window.__mcApp._autoReconnect = true; });
+            check('…which works', await w.connect(), await w.status());
+            await w.drop();
+            check('a lost link raises the alarm at once, not after trying in vain', await w.disconnected(1000) && await w.alarm(), `${await w.status()}, alarm ${await w.alarm()}`);
+        });
     },
 
     async 'a silent radio'(check) {
@@ -718,6 +842,16 @@ const scenarios = {
             check('no packet gets the position where the signal was lost', got.length === 60 && !at(50.1), `${at(null)} without a position, ${at(50.1)} with the old one, ${at(50.9)} with the new one`);
             check('…and soon they get the new one', at(50.9) > 10 && await w.note() === 'GPS 8 sats', `${at(50.9)}, ${await w.note()}`);
         }, { source: 'device' });
+        // With the screen off, the app's timers stand still: only a packet makes it ask.
+        await world(new Radio({ gps: '> on, active, 7 sats 4m ago, continuous' }), async w => {
+            await w.connect(); await w.settled();
+            await w.waitNote('⚠ GPS fix 4 min old');
+            await sleep(1200);   // (it has read the position once more by then)
+            await w.page.evaluate(() => { const a = window.__mcApp; clearInterval(a._deviceRefreshTimer); a.devicePos._gpsAt -= 60000; a.devicePos._readAt -= 60000; });
+            Object.assign(w.radio, { gps: '> on, active, 8 sats 0s ago, continuous', lat: 50.9 });
+            const p = await w.packet();
+            check('screen off: the first packet after the signal is back gets the new position', p?.lat === 50.9, JSON.stringify(p));
+        }, { source: 'device' });
     },
 
     // Its commands and the question about the GPS get the same kind of reply.
@@ -765,6 +899,8 @@ const scenarios = {
         await world(new Radio({ fw: 'v1.12.0', protocol: 10 }), async w => {
             await w.connect(); await w.settled();
             check('v1.12.0: said so, without asking', await w.waitNote('older firmware, GPS age unknown') && !w.radio.commands().length, `${await w.note()} / ${w.radio.commands().join()}`);
+            const at = c => w.radio.log.find(e => e.data[0] === c)?.t, ms = at(4) - at(22);
+            check('…and without waiting for an answer that can\'t come', ms < 1000, `${ms} ms until it asked for the contacts`);
         }, { source: 'device' });
     },
 

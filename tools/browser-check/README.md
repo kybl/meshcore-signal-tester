@@ -38,19 +38,20 @@ duplicated tab gets its own session while a plain reload keeps its own,
 yesterday's data stays visible with a 1 h Display window (import and resume),
 discover rows keep their type, and a theme flip recolours the SNR/RSSI cells.
 
-`ble-check.mjs` puts a fake companion radio behind Chromium's Web Bluetooth
-(the DevTools domain `BluetoothEmulation`) and watches what the app sends it:
-that connecting and disconnecting never unsubscribes (which makes an nRF52
-radio write its settings), that a slow, silent or cancelled connection doesn't
-upset the next one, that a radio not paired yet connects once its PIN is
-entered, that no two writes overlap, that the picker offers radios with a name
-of their own, and that packets get the radio's position only while its GPS fix
-is current. One scenario runs the Android app's page: `native-bridge.js`, with a
-stand-in for the native code behind it. The script imitates two habits of Chrome
-the emulation lacks: frames go to the object that made the subscription, and a
-write is refused while another one is under way. Pass part of a scenario's name
-to run only that one; `APP_ROOT=<dir>` runs it on another version of the app, to
-compare. It needs Chromium's *headless shell*.
+`ble-check.mjs` puts a fake companion radio behind Chromium's Web Bluetooth (the
+DevTools domain `BluetoothEmulation`) and watches what the app sends it: that
+connecting and disconnecting never unsubscribes (which makes an nRF52 radio
+write its settings), that a slow, silent or canceled connection doesn't upset
+the next one, that a radio not paired yet connects once its PIN is entered, that
+no two writes overlap, that the picker offers radios with a name of their own,
+that packets get the radio's position only while its GPS fix is current, and
+that after "Restart device" there is one connection again, or none if the user
+disconnects meanwhile. Some scenarios run the Android app's page:
+`native-bridge.js`, with a stand-in for the native code behind it. The script
+imitates two habits of Chrome the emulation lacks: frames go to the object that
+made the subscription, and a write is refused while another one is under way.
+Pass part of a scenario's name to run only that one; `APP_ROOT=<dir>` runs it on
+another version of the app, to compare. It needs Chromium's *headless shell*.
 
 Chromium is auto-detected from `PLAYWRIGHT_BROWSERS_PATH` or `/opt/pw-browsers`
 (the pre-provisioned build). The script starts its own static server, so no

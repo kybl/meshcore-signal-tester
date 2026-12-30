@@ -675,11 +675,26 @@ console.log('\nMeshCore Signal Tester — 1.3.2 fix checks\n');
         app._lastRxAt -= 91000;
         await new Promise(r => setTimeout(r, 10500));
         out.wifiDropped = dropped; out.wifiClosed = w.closed;
+        // 4) Position from the radio: the age of its GPS fix is known before the contact list comes in
+        const send = app._sendFrame, order = [], u = mkPort();
+        const reply = (...b) => setTimeout(() => app.handlePayload(Uint8Array.from(b)), 20);
+        app._sendFrame = async b => {
+            order.push(b[0]);
+            if (b[0] === 22) reply(13, 14);
+            if (b[0] === 66 && new TextDecoder().decode(b.subarray(1)) === 'st|gps') reply(29, ...new TextEncoder().encode('st|> on, active, no fix, continuous'));
+        };
+        app._locSource = 'device'; app._serialBtnKind = 'serial';
+        app.serialPort = u; app.device = { kind: 'serial' }; app.conn.beginAttempt('serial');
+        app._setDeviceLocation(50.1, 14.4);                      // as read while detecting the device
+        await app._finishCompanionConnect(u);
+        out.usbOrder = order.join(); out.usbCollecting = app._collecting; out.usbLat = app._myLocation().lat;
+        app.onDisconnected(); app._sendFrame = send; app._locSource = 'phone';
         return out;
     });
     check('auto-reconnect to a device that does not answer shows no dialog', dialogs.length === 0, JSON.stringify({ r, dialogs }));
     check('Cancel while a port is opening: status Disconnected, port closed once open', /Disconnected/.test(r.afterCancel) && r.slowClosed === 1 && !r.serialAfter, JSON.stringify(r));
     check('a WiFi companion silent for 90 s is treated as dropped', r.wifiDropped === 1 && r.wifiClosed >= 1, JSON.stringify(r));
+    check('USB/WiFi, position from the radio: its GPS is checked before the contact list', r.usbOrder === '20,22,66,4' && r.usbCollecting && r.usbLat === null, JSON.stringify(r));
     check('no page errors (connection fixes)', errors.length === 0, errors.join(' | '));
     await ctx.close();
 }

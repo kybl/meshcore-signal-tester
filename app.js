@@ -10,7 +10,7 @@ import { ContactsDirectory } from './contacts-directory.js?v=2';
 import { SelectionModel } from './selection-model.js?v=1';
 import { ColumnModel } from './column-model.js?v=3';
 import { ConnectionState, ReconnectController } from './connection-state.js?v=6';
-import { DevicePosition, GPS_COMMAND, gpsReplyText, gpsNote, isGpsStale } from './device-position.js?v=2';
+import { DevicePosition, GPS_COMMAND, gpsReplyText, gpsNote, isGpsStale } from './device-position.js?v=3';
 import { matchRadioPreset, formatRadioConfig, parseApiPresets, setActivePresets, PRESETS_CONFIG_URL } from './radio-presets.js?v=3';
 import { buildCsv, parseCsv } from './csv.js?v=8';
 import { Store } from './storage.js?v=1';
@@ -161,6 +161,8 @@ class MeshCoreApp {
         });
         this._devQueries = 0;              // CMD_DEVICE_QUERY sent on this connection, and when — see _onCompanionReady
         this._devQueryAt = 0;
+        this._rxGainRead = false;          // the RX gain states have been asked for on this connection
+        this._gpsKnown = null;             // called when the radio has told about its GPS, or can't — see _checkGpsFirst
         this._pendingPosFields = [];       // repeater get lat/lon replies awaited, in order
         this._posQueryTimer = null;
         this._radioConfig = null;          // connected device's radio settings (freqKhz/bwKhz/sf/cr) — see _setRadioConfig
@@ -589,7 +591,7 @@ class MeshCoreApp {
         document.getElementById('savedDevices')?.addEventListener('click', e => {
             const quickBtn = e.target.closest('.saved-btn');
             const forgetBtn = e.target.closest('.forget-btn');
-            if (quickBtn) { this._cancelAutoReconnect(); this.quickConnect(quickBtn.dataset.id).catch(e => console.error('Quick connect failed:', e)); }
+            if (quickBtn) { this._beginManualConnect(); this.quickConnect(quickBtn.dataset.id).catch(e => console.error('Quick connect failed:', e)); }
             if (forgetBtn) this.forgetDevice(forgetBtn.dataset.id);
         });
 
@@ -1268,7 +1270,7 @@ class MeshCoreApp {
             'messages':
                 'Click any RSSI or SNR cell to expand full packet detail and raw hex, including reception time with millisecond precision. Click the hex string in an expanded row to copy it to the clipboard. Click a repeater column header to select that repeater — syncs with Seen Repeaters, charts, and 3D map. Repeater columns are ordered by: packets received in the last 5 min (desc), then how many of the newest packets on the first page came via that repeater, then last RSSI, last SNR, total RX count, then alphabetically.',
             'tools':
-                'Shown while a companion radio is connected. RX gain (firmware v1.18.0+): "Boosted" is the radio chip\'s boosted receive gain (on by default — off lowers sensitivity and so the RSSI/SNR you measure); "External LNA" is the extra receive amplifier some boards have (e.g. Heltec V4) and appears only on those. Both are saved on the radio. Keep them the same when comparing measurements. TX power: the radio\'s transmit power, read from the device; "Set" changes it on the device (saved there, applies immediately) — the allowed maximum is reported by the radio itself. Trace: sends a trace along a path of repeater IDs and shows the SNR measured at every hop. A single ID (e.g. "5E", or a longer "5E9F") is a round trip to that neighbour: ↑ is how well the repeater heard you, ↓ how well you heard it back. For a longer route, give the way out and back, e.g. "5E,8A,5E". All IDs must be the same length (2, 4 or 8 hex digits). With a repeater selected, an empty field traces to that repeater. The trace also appears as a "Trace" row in Received packets. Restart device: restarts the radio (after a confirmation); the app reconnects by itself once it is back, without the disconnect alarm. With older firmware (before v1.18) a restart can, rarely, wipe the settings and key of nRF52 boards such as the T1000-E — keep a backup.',
+                'Shown while a companion radio is connected. RX gain (firmware v1.18.0+): "Boosted" is the radio chip\'s boosted receive gain (on by default — off lowers sensitivity and so the RSSI/SNR you measure); "External LNA" is the extra receive amplifier some boards have (e.g. Heltec V4) and appears only on those. Both are saved on the radio. Keep them the same when comparing measurements. TX power: the radio\'s transmit power, read from the device; "Set" changes it on the device (saved there, applies immediately) — the allowed maximum is reported by the radio itself. Trace: sends a trace along a path of repeater IDs and shows the SNR measured at every hop. A single ID (e.g. "5E", or a longer "5E9F") is a round trip to that neighbour: ↑ is how well the repeater heard you, ↓ how well you heard it back. For a longer route, give the way out and back, e.g. "5E,8A,5E". All IDs must be the same length (2, 4 or 8 hex digits). With a repeater selected, an empty field traces to that repeater. The trace also appears as a "Trace" row in Received packets. Restart device: restarts the radio (after a confirmation); the app reconnects by itself once it is back (over Bluetooth in a browser it asks you to connect again), without the disconnect alarm. With older firmware (before v1.18) a restart can, rarely, wipe the settings and key of nRF52 boards such as the T1000-E — keep a backup.',
             'cli':
                 'Shown while a repeater is connected over USB, or a companion radio with firmware v1.18.0 or newer (protocol v14). Type a CLI command (e.g. "ver", "get tx", "set tx 20", "get radio.rxgain"; on a repeater also "neighbors", "clock") and press Enter or Send; the reply appears above. ↑/↓ recall earlier commands. While a command is running, the app pauses its own background polling so the reply isn\'t mixed with it. Commands that would stop the capture or restart/erase the device ask for confirmation first; "reboot" (or the Restart button) reconnects by itself afterwards. Settings changed with "set" are saved on the device; some (radio parameters) take effect only after a restart.',
             'msg-filter':
@@ -1302,7 +1304,7 @@ class MeshCoreApp {
             'discover':
                 'Sends an active DISCOVER_REQ broadcast — this is not passive listening, it injects traffic into the mesh. Nearby nodes with firmware ≥ v1.10 reply with their public key, name, GPS position, and the SNR they measured for your signal (uplink). Nodes don\'t answer when their owner has hidden them (adverts turned off, firmware v1.18.0+) or, on older firmware, when a repeater has "repeat off" — so a missing reply doesn\'t always mean the node is out of range. With a repeater connected over USB, the button instead asks the repeater to discover its own neighbours ("discover.neighbors") and then reads its neighbour table. Please don\'t press it more than once a minute.',
             'auto-reconnect':
-                'When the connection to the device drops unexpectedly (out of range, device reset, cable unplugged), automatically retry the last device. In the Android app it keeps retrying (a fast burst, then once a minute) for as long as the background service is alive, and also retries the moment you switch Bluetooth back on or return to the app — so a link the phone dropped while backgrounded recovers on its own. In a browser it tries a few times, then raises the disconnect alarm. This option only appears where a silent reconnect is possible: the Android app (Bluetooth, USB or WiFi) or desktop Chrome/Edge. It is hidden for Bluetooth in a mobile browser, because there the browser forces a manual device-picker confirmation on every connection for privacy reasons — so it can never reconnect on its own.',
+                'When the connection to the device drops unexpectedly (out of range, device reset, cable unplugged), automatically retry the last device. In the Android app it keeps retrying (a fast burst, then once a minute) for as long as the background service is alive, and also retries the moment you switch Bluetooth back on or return to the app — so a link the phone dropped while backgrounded recovers on its own. In desktop Chrome/Edge it tries a few times, then raises the disconnect alarm. There it works for USB. For Bluetooth the browser wants you to pick the device each time, so the alarm comes right away, unless the experimental setting chrome://flags/#enable-web-bluetooth-new-permissions-backend is turned on. This option is hidden in a mobile browser, which never lets a page reconnect on its own.',
         };
 
         const tipEl = document.getElementById('helpTip');
@@ -1453,8 +1455,18 @@ class MeshCoreApp {
         return 'Web Bluetooth API is not available.\n\nRequirements:\n• Chrome or Edge browser\n• Page must be served over HTTPS or localhost';
     }
 
-    async connectBluetooth() {
+    // The first step of every connection the user starts. It supersedes the
+    // automatic reconnect, including the one still to come after a restart:
+    // that would connect while the user is choosing a device, and then there
+    // would be two connections.
+    _beginManualConnect() {
         this._cancelAutoReconnect();
+        this._cancelRestart();
+        this._resetConnectBtn();   // nothing is "Reconnecting…" any more
+    }
+
+    async connectBluetooth() {
+        this._beginManualConnect();
         if (!navigator.bluetooth) {
             alert(this._bluetoothUnavailableMessage());
             return;
@@ -1574,6 +1586,7 @@ class MeshCoreApp {
     _resetConnectBtn() {
         this.updateStatus('Disconnected', 'disconnected');
         this._setConnectIdle();
+        this._stopCaptureServiceIfIdle();
     }
 
     // Idle state: every transport button offers to start a connection.
@@ -1745,6 +1758,8 @@ class MeshCoreApp {
         // commands mid-dump can stall the contact stream.
         await this.sendBatteryQuery();
         if (gone()) return;
+        await this._checkGpsFirst();
+        if (gone()) return;
         await this.sendGetContacts();
         // A drop (or user cancel) during any of the awaits above already ran
         // onDisconnected() and reset the UI — bail before we clobber it with a
@@ -1780,6 +1795,7 @@ class MeshCoreApp {
     // remember the objects that may have the subscription (`holders`; that
     // also keeps them from being garbage-collected) and listen on all of them.
     _bleListen(holders) {
+        this._bleUnlisten?.();   // an attempt that this one replaces may be listening already
         const on = [...holders];
         let heard = false;
         const onData = e => {
@@ -1836,7 +1852,7 @@ class MeshCoreApp {
     // --- USB / Web Serial connection ---
 
     async connectUsb() {
-        this._cancelAutoReconnect();
+        this._beginManualConnect();
         if (!navigator.serial) {
             alert('Web Serial API is not available.\n\nRequirements:\n• Chrome, Edge, or Opera (desktop)\n• Page must be served over HTTPS or localhost');
             return;
@@ -1854,7 +1870,7 @@ class MeshCoreApp {
     }
 
     async connectWifi() {
-        this._cancelAutoReconnect();
+        this._beginManualConnect();
         // Raw TCP can't be opened from a browser; only the native Android host
         // can. Off-app, explain why and where it works (the button is shown
         // everywhere by request).
@@ -2092,6 +2108,8 @@ class MeshCoreApp {
         // Battery first (a one-frame request/reply), then the contact dump —
         // injecting commands mid-dump can stall the contact stream.
         await this.sendBatteryQuery();
+        if (this.serialPort !== port) return;
+        await this._checkGpsFirst();
         if (this.serialPort !== port) return;
         await this.sendGetContacts();
         // A drop during the await above swaps serialPort out (onDisconnected) —
@@ -2588,37 +2606,42 @@ class MeshCoreApp {
     // the drop can take a while to be noticed. The closure counts as intended
     // (no alarm), and the reconnect cycle starts after a few seconds — even
     // with Auto-reconnect off, since a restart asked for by the user implies
-    // "and come back".
+    // "and come back". Where the browser won't let us (see _canAutoReconnect),
+    // the status asks the user to connect again.
     async _restartDevice(confirmed = false) {
         const mode = this.conn.mode;
         if (!this.conn.established || (mode !== 'companion' && mode !== 'repeater')) return;
-        if (!confirmed && !confirm('Restart the device?\n\nThe connection drops while it restarts; the app reconnects automatically when it is back (about 10 s).'
+        const id = this._lastConnectedId;
+        // Where a reconnect needs a user gesture (Bluetooth in most browsers),
+        // retrying would only fail and end in the alarm.
+        const comeBack = !!id && this._canAutoReconnect(id);
+        if (!confirmed && !confirm('Restart the device?\n\nThe connection drops while it restarts; '
+            + (comeBack ? 'the app reconnects automatically when it is back (about 10 s).' : 'connect again when it is back (after about 10 s).')
             + (mode === 'companion' && !this._companionCli()
                 ? '\n\nNote: with this older firmware a restart can, rarely, wipe the device\'s settings and key on nRF52 boards (e.g. T1000-E, RAK). Keep a backup (export it in the MeshCore app). Firmware v1.18 or newer restarts more safely.'
                 : ''))) return;
-        const id = this._lastConnectedId;
         // Mark the drop as intended BEFORE sending: boards with native USB
         // (nRF52, ESP32-S3) vanish from the bus the instant they reset, so the
         // read loop can end — and would raise the alarm — before we close.
         // _restartPending also keeps the Android capture service up across
-        // the gap until the reconnect starts.
+        // the gap until the reconnect starts. It is cleared when the user takes
+        // over: disconnects, or starts a connection by hand.
         this.conn.intendDisconnect();
         this._restartPending = true;
-        try {
-            if (mode === 'companion') {
-                const reboot = new TextEncoder().encode('reboot');
-                await this._sendFrame(new Uint8Array([this._companionCli() ? 66 : 19, ...reboot]));
-            } else await this._serialWriteText('reboot\r\n');
-        } catch (_) {}
+        this.updateStatus('Restarting device…', 'connecting');
+        const sent = mode === 'companion'
+            ? this._sendFrame(new Uint8Array([this._companionCli() ? 66 : 19, ...new TextEncoder().encode('reboot')]))
+            : this._serialWriteText('reboot\r\n');
+        // Don't insist on an acknowledgement: an ESP32 on Bluetooth resets
+        // before it gets out, so we would be waiting for the link to time out.
+        await Promise.race([sent.catch(() => {}), new Promise(r => setTimeout(r, 1000))]);
         this._cliAppend?.('Restarting the device…', 'cli-note');
         await new Promise(r => setTimeout(r, 600));    // let the command leave before we close
-        this._restarting = true;
-        try { if (this.conn.established) await this.disconnect(); }
-        finally { this._restarting = false; }
-        // Where a reconnect needs a user gesture (Bluetooth in a mobile
-        // browser), retrying would only fail and end in the alarm.
-        if (!id || !this._canAutoReconnect()) {
-            this._restartPending = false;
+        if (!this._restartPending) return;
+        if (this.conn.established) await this.disconnect({ restarting: true });
+        if (!this._restartPending) return;
+        if (!comeBack) {
+            this._cancelRestart();
             this._stopCaptureServiceIfIdle();
             this.updateStatus('Device restarting — connect again when it is back', 'disconnected');
             return;
@@ -2632,6 +2655,11 @@ class MeshCoreApp {
             this.reconnect.start();
             this._startPairingWatch();
         }, 4000);
+    }
+
+    _cancelRestart() {
+        clearTimeout(this._restartReconnectTimer);
+        this._restartPending = false;
     }
 
     // --- Radio tools (companion) ---
@@ -2653,15 +2681,39 @@ class MeshCoreApp {
         // Only once the contact sync is over (finished or given up) — an
         // injected command can stall the dump, and over BLE SELF_INFO arrives
         // before the dump has even started. Its end calls back here.
-        if (this._fwVer != null || !this._contactsSynced || this._contactsFetchActive) return;
+        if (!this._contactsSynced || this._contactsFetchActive) return;
+        if (this._fwVer != null) {
+            if (this._companionCli() && !this._rxGainRead) { this._rxGainRead = true; this._readRxGain(); }
+            return;
+        }
         // Unanswered, the question is repeated after 5 s, twice at most (every
         // SELF_INFO gets us here, so once a second while the position comes
         // from the radio).
         const now = Date.now();
         if (this._devQueries && (this._devQueries >= 3 || this._toolBusy || Math.abs(now - this._devQueryAt) < 5000)) return;
+        this._sendDeviceQuery();
+    }
+
+    _sendDeviceQuery() {
         this._devQueries++;
-        this._devQueryAt = now;
+        this._devQueryAt = Date.now();
         this._sendFrame(new Uint8Array([22, 3])).catch(() => {});   // CMD_DEVICE_QUERY, app protocol v3
+    }
+
+    // Packets count as soon as we are connected, while the contact list — up to
+    // half a minute of it the first time — is still coming in and must not be
+    // interrupted. So if packets take their position from the radio, find out
+    // before it how old that is. Without an answer, go on after 1.5 s.
+    async _checkGpsFirst() {
+        if (this._locSource !== 'device') return;
+        let timer;
+        await new Promise(resolve => {
+            this._gpsKnown = resolve;
+            timer = setTimeout(resolve, 1500);
+            this._sendDeviceQuery();       // the reply leads to the question about the GPS
+        });
+        clearTimeout(timer);
+        this._gpsKnown = null;
     }
 
     // RESP_CODE_DEVICE_INFO: [1] = protocol version code, [60-79] = firmware
@@ -2680,9 +2732,10 @@ class MeshCoreApp {
         if (this.conn.mode !== 'companion') return;
         if (this._companionCli()) {
             this._showRepeaterConsole(true, 'Companion console');
-            if (this._deviceRefreshTimer) this.devicePos.ask();   // the GPS state, if it's wanted
-            this._readRxGain();
-        }
+            if (this._gpsKnown) this._sendFrame(this._cliFrame(GPS_COMMAND)).catch(() => {});
+            else if (this._deviceRefreshTimer) this.devicePos.ask();   // the GPS state, if it's wanted
+        } else this._gpsKnown?.();
+        this._onCompanionReady();
         this._updateFwNote();
         this._updateLocSourceWarning();
     }
@@ -2696,6 +2749,7 @@ class MeshCoreApp {
 
     _handleGpsReply(text) {
         this.devicePos.gotGps(text);
+        this._gpsKnown?.();
         this._updateLocSourceWarning();
         this._updateFwNote();
     }
@@ -2733,7 +2787,9 @@ class MeshCoreApp {
     _hideCompanionTools() {
         document.getElementById('toolsWrap')?.classList.add('hidden');
         this.devicePos.reset();
+        this._gpsKnown?.();
         this._devQueries = 0;
+        this._rxGainRead = false;
         this._contactsSynced = false;
         this._fwVer = null;
         this._fwName = null;
@@ -3667,7 +3723,7 @@ class MeshCoreApp {
         const lat = ((payload[36] | (payload[37] << 8) | (payload[38] << 16) | (payload[39] << 24)) | 0) / 1e6;
         const lon = ((payload[40] | (payload[41] << 8) | (payload[42] << 16) | (payload[43] << 24)) | 0) / 1e6;
         this._setDeviceLocation(lat, lon);
-        this.devicePos.gotPosition();
+        this.devicePos.gotPosition(`${lat},${lon}`);
         this._updateLocSourceWarning();
         if (payload.length >= 58) {
             const dv = new DataView(payload.buffer, payload.byteOffset);
@@ -7246,14 +7302,19 @@ class MeshCoreApp {
     // detection alone can't tell that apart. So on a mobile browser we treat a
     // silent reconnect as impossible and hide the toggle (the native app is
     // unaffected — it returns early above).
-    _canAutoReconnect() {
+    //
+    // With an id: whether it is possible for that saved device. In a desktop
+    // Chrome that is so for USB, but for Bluetooth only with getDevices(),
+    // which is still experimental and off by default.
+    _canAutoReconnect(id = null) {
         if (window.__MESHCORE_NATIVE__) return true;
         const ua = navigator.userAgent || '';
         const mobileWeb = navigator.userAgentData?.mobile === true
             || /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
         if (mobileWeb) return false;
-        if (navigator.bluetooth?.getDevices) return true;
-        if (navigator.serial) return true;
+        const kind = id && this.getSavedDevices().find(d => d.id === id)?.transport;
+        if (kind !== 'serial' && navigator.bluetooth?.getDevices) return true;
+        if (kind !== 'ble' && navigator.serial) return true;
         return false;
     }
 
@@ -7280,7 +7341,7 @@ class MeshCoreApp {
         // try (keepGoing) — try right away instead.
         if (this.reconnect.active) { this.reconnect.kick(); return; }
         if (this.device || this.serialPort) return;
-        if (!this._lastConnectedId) return;
+        if (!this._lastConnectedId || !this._canAutoReconnect(this._lastConnectedId)) return;
         this.reconnect.start();
         this._startPairingWatch();
     }
@@ -8027,12 +8088,13 @@ class MeshCoreApp {
         return formatWhenMs(timestamp);
     }
 
-    async disconnect() {
+    // `restarting`: by _restartDevice, not by the user.
+    async disconnect({ restarting = false } = {}) {
         // The user explicitly asked to disconnect — suppress the surprise-
         // disconnect alarm that onDisconnected() would otherwise raise, and stop
         // any auto-reconnect cycle (and a reconnect pending after a restart).
         this._cancelAutoReconnect();
-        if (!this._restarting) { clearTimeout(this._restartReconnectTimer); this._restartPending = false; }
+        if (!restarting) this._cancelRestart();
         // Cancel while a USB/WiFi port is still opening: nothing is connected
         // yet (no transport kind), so the BLE teardown below would run and stop
         // the capture service while the open carries on. Just drop the attempt.
@@ -8043,9 +8105,7 @@ class MeshCoreApp {
             // reconnect the user just cancelled.
             this.conn.intendDisconnect();
             this.conn.drop();
-            this.updateStatus('Disconnected', 'disconnected');
             this._resetConnectBtn();
-            this._stopCaptureServiceIfIdle();
             return;
         }
         this.conn.intendDisconnect();
@@ -8191,7 +8251,8 @@ class MeshCoreApp {
         const surprise = this.conn.drop({ midReconnect: this.reconnect.active });
         if (surprise) {
             this._playDisconnectAlarm();   // audible cue on every unexpected drop (if sound on)
-            if (this._autoReconnect && this._lastConnectedId) { this.reconnect.start(); this._startPairingWatch(); }
+            const id = this._lastConnectedId;
+            if (this._autoReconnect && id && this._canAutoReconnect(id)) { this.reconnect.start(); this._startPairingWatch(); }
             else this._showDisconnectAlarm();
         }
         // Settled disconnected with no reconnect running → tear down the

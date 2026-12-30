@@ -24,7 +24,7 @@
          mismatch silently downloads the file twice. The list is kept in sync
          by test/modulepreload.test.js (run `node --test` after changing any
          import or ?v= cache buster). -->
-    <link rel="modulepreload" href="app.js?v=504">
+    <link rel="modulepreload" href="app.js?v=505">
     <link rel="modulepreload" href="capture-model.js?v=7">
     <link rel="modulepreload" href="chart-cache.js?v=2">
     <link rel="modulepreload" href="chart-zoom.js?v=1">
@@ -33,7 +33,7 @@
     <link rel="modulepreload" href="connection-state.js?v=6">
     <link rel="modulepreload" href="contacts-directory.js?v=2">
     <link rel="modulepreload" href="csv.js?v=8">
-    <link rel="modulepreload" href="device-position.js?v=2">
+    <link rel="modulepreload" href="device-position.js?v=3">
     <link rel="modulepreload" href="frame.js?v=2">
     <link rel="modulepreload" href="geo.js?v=1">
     <link rel="modulepreload" href="map-cache.js?v=4">
@@ -444,7 +444,7 @@
             <p>Once connected, the green status box shows the device's node name, its battery level, and — matched against a built-in list of the standard MeshCore radio presets (consulting the official online list only when the radio reports settings the built-in list doesn't know) — which preset the radio is using (frequency, bandwidth, spreading factor, coding rate). For a companion it also shows the firmware and protocol version — in amber when the firmware is too old for some of the tools below.</p>
 
             <div class="help-section-title">Radio tools &amp; console</div>
-            <p>With a <b>companion</b> connected, the <b>Radio tools</b> section lets you read and set the <b>TX power</b>, run a <b>Trace</b> to a repeater (the SNR in both directions — how well it hears you and you hear it — or of every hop along a longer path), switch the <b>RX gain</b> (boosted receive gain, and an external LNA on boards that have one; firmware v1.18.0+) and <b>restart</b> the device — the app reconnects by itself once it is back. Keep the RX gain the same when comparing measurements: it directly changes the RSSI and SNR you see.</p>
+            <p>With a <b>companion</b> connected, the <b>Radio tools</b> section lets you read and set the <b>TX power</b>, run a <b>Trace</b> to a repeater (the SNR in both directions — how well it hears you and you hear it — or of every hop along a longer path), switch the <b>RX gain</b> (boosted receive gain, and an external LNA on boards that have one; firmware v1.18.0+) and <b>restart</b> the device — the app reconnects by itself once it is back, or, over Bluetooth in a browser, asks you to connect again. Keep the RX gain the same when comparing measurements: it directly changes the RSSI and SNR you see.</p>
             <p>A <b>console</b> section lets you type device commands and see the replies: always for a <b>repeater</b> on USB (its text CLI), and for a companion with firmware v1.18.0 or newer (e.g. <code>get radio.rxgain</code>, <code>get tx</code>). Commands that would stop the capture, or restart or erase the device, ask for confirmation first.</p>
 
             <div class="help-section-title">Key concepts</div>
@@ -523,6 +523,6 @@
         </div>
     </div>
 
-    <script type="module" src="app.js?v=504"></script>
+    <script type="module" src="app.js?v=505"></script>
 </body>
 </html>

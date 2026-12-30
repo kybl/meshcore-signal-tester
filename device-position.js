@@ -111,7 +111,7 @@ const longerThan = (ms, since, now) => since == null || now < since || now - sin
 // deps: now()           — ms, wall clock
 //       canAsk()        — may a command be sent to the radio right now?
 //       wantsGps()      — does the age of the fix matter, and can the firmware tell?
-//       sendPosition()  — send CMD_APP_START; the app calls gotPosition() on SELF_INFO
+//       sendPosition()  — send CMD_APP_START; the app calls gotPosition(pos) on SELF_INFO
 //       sendGps()       — send GPS_COMMAND; the app calls gotGps() on its reply
 //       deliver(frame, at) — process a packet frame that arrived at `at`
 export class DevicePosition {
@@ -135,6 +135,7 @@ export class DevicePosition {
         this._gps = gps;           // last GPS state (parseGpsStatus) and…
         this._gpsAt = at;          // …when it arrived
         this._regained = null;     // a newer one that doesn't count yet: { gps, at, fixAt } — see gotGps
+        this._lostPos = null;      // what the radio reports while its fix is too old
     }
 
     // What is known about the radio's GPS, with the age of the fix as of now;
@@ -176,7 +177,7 @@ export class DevicePosition {
             // The GPS has found its signal again. But the position we have is
             // still the one where it was lost, and so may the next one be, if
             // the radio hasn't updated it yet. So this counts only once we have
-            // read a position that must be a newer one.
+            // read a position that must be a newer one — see gotPosition.
             this._regained = { gps, at, fixAt: this._regained?.fixAt ?? at - gps.ageS * 1000 };
         } else {
             this._setGps(gps, at);
@@ -184,10 +185,16 @@ export class DevicePosition {
         if (this.d.canAsk()) this.d.sendPosition();
     }
 
-    gotPosition() {
+    // A position arrived. (`pos` is only compared with others.)
+    gotPosition(pos) {
         this._readAt = this.d.now();
         const next = this._regained;
-        if (next && longerThan(UPDATE_MS, next.fixAt, this._readAt)) this._setGps(next.gps, next.at);
+        // Is this one from after the signal came back? Surely when it has
+        // changed: without a signal the radio keeps reporting the same one.
+        // Otherwise once the radio has had the time to update it.
+        if (next && (this._lostPos != null && pos !== this._lostPos
+                     || longerThan(UPDATE_MS, next.fixAt, this._readAt))) this._setGps(next.gps, next.at);
+        if (isGpsStale(this._gps)) this._lostPos ??= pos;
         this.release();
     }
 

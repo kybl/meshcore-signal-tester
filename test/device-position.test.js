@@ -102,25 +102,27 @@ test('the note warns exactly when packets are left without a position', () => {
 // --- asking, and holding packets for a current reading ----------------------------
 
 // A radio connection with a clock of its own. `sent` lists what was asked,
-// `got` the packets handed over: [frame, arrival time, position at that moment].
+// `got` the packets handed over: [frame, arrival time, the position it gets].
 function rig(over = {}) {
     const r = { t: 1_000_000, sent: [], got: [], pos: 'P0', can: true, wants: true };
+    const stamp = () => isGpsStale(r.dp.gps()) ? null : r.pos;
     r.dp = new DevicePosition({
         now: () => r.t,
         canAsk: () => r.can,
         wantsGps: () => r.wants,
         sendPosition: () => r.sent.push('pos'),
         sendGps: () => r.sent.push('gps'),
-        deliver: (frame, at) => r.got.push([frame, at - 1_000_000, r.pos]),
+        deliver: (frame, at) => r.got.push([frame, at - 1_000_000, stamp()]),
         ...over,
     });
     r.asked = () => r.sent.splice(0);
-    r.position = p => { r.pos = p; r.dp.gotPosition(); };
-    r.packet = f => { if (!r.dp.hold(f)) r.got.push([f, r.t - 1_000_000, r.pos]); };
+    r.position = p => { r.pos = p; r.dp.gotPosition(p); };
+    r.packet = f => { if (!r.dp.hold(f)) r.got.push([f, r.t - 1_000_000, stamp()]); };
     return r;
 }
 
 const OK7 = '> on, active, 7 sats 1s ago, continuous';
+const LOST = '> on, active, 5 sats 4m ago, continuous', FOUND = '> on, active, 8 sats 0s ago, continuous';
 
 test('asked once a second, every fifth question or so is about the GPS', () => {
     const r = rig();
@@ -183,18 +185,25 @@ test('older firmware is asked again only once a minute', () => {
 
 test('signal lost and found: the new fix counts only with a position from after it', () => {
     const r = rig(), stale = () => isGpsStale(r.dp.gps());
-    r.dp.gotGps('> on, active, 5 sats 4m ago, continuous'); r.position('tunnel');
+    r.dp.gotGps(LOST); r.position('tunnel');
     r.t += 1000; r.asked();
-    r.dp.gotGps('> on, active, 8 sats 0s ago, continuous');
+    r.dp.gotGps(FOUND);
     assert.deepEqual(r.asked(), ['pos']);
     assert.ok(stale(), 'the position we have is from before');
     r.t += 100; r.position('tunnel');
     assert.ok(stale(), 'the radio may not have updated the one it reports');
-    r.t += 800; r.dp.gotGps('> on, active, 8 sats 0s ago, continuous');
     r.t += 100; r.position('road');
+    assert.deepEqual(r.dp.gps(), { state: 'on', ageS: 0, sats: 8 }, 'now it has');
+
+    // Found again on the very same spot, which looks like no update at all.
+    r.dp.gotGps(LOST); r.position('bench');
+    r.t += 1000; r.dp.gotGps(FOUND);
+    r.t += 100; r.position('bench');
+    r.t += 800; r.dp.gotGps(FOUND);
+    r.t += 100; r.position('bench');
     assert.ok(stale(), 'not a full second yet');
-    r.t += 100; r.position('road');
-    assert.deepEqual(r.dp.gps(), { state: 'on', ageS: 0, sats: 8 });
+    r.t += 100; r.position('bench');
+    assert.ok(!stale(), 'by now the radio must have updated it');
 
     // The first fix after the GPS was turned on, some seconds old by now: the
     // position the radio reports is the new one already.
@@ -212,6 +221,29 @@ test('signal lost and found: the new fix counts only with a position from after 
     r.t += 1000; r.dp.gotGps('> on, active, 4 sats 0s ago, continuous');
     r.t += 100; r.position('tunnel');
     assert.ok(stale());
+
+    // Found and lost again unnoticed, somewhere else: that is the old position now.
+    r.dp.gotGps(LOST); r.position('bridge');
+    r.t += 60_000; r.dp.gotGps('> on, active, 5 sats 40s ago, continuous'); r.position('second bridge');
+    r.t += 5000; r.dp.gotGps(FOUND);
+    r.t += 100; r.position('second bridge');
+    assert.ok(stale());
+});
+
+test('timers stopped: the first packet after a GPS outage gets its position', () => {
+    const r = rig();
+    r.dp.gotGps(OK7); r.position('road'); r.asked();
+    // The radio's answers to whatever is asked, `pos` being where it thinks it is.
+    const answer = (gps, pos) => {
+        assert.deepEqual(r.asked(), ['gps']); r.t += 50; r.dp.gotGps(gps);
+        assert.deepEqual(r.asked(), ['pos']); r.t += 50; r.position(pos);
+    };
+    r.t += 60_000; r.packet('A'); answer('> on, active, 3 sats 45s ago, continuous', 'tunnel');
+    r.t += 60_000; r.packet('B'); answer('> on, active, 3 sats 1m ago, continuous', 'tunnel');
+    // For minutes now the signal has been back, but nobody asked.
+    r.t += 300_000; r.packet('C'); answer(FOUND, 'valley');
+    r.packet('D');
+    assert.deepEqual(r.got.map(g => [g[0], g[2]]), [['A', null], ['B', null], ['C', 'valley'], ['D', 'valley']]);
 });
 
 test('a position is as old as its reading, whatever the GPS says meanwhile', () => {
