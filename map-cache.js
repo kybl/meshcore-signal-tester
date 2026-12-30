@@ -26,7 +26,7 @@ export class MapCache {
     #model;
     #deps;               // { resolveCol, displayCutoff, lastView, pushPoints, pushSentPoints }
     #targetDots;
-    #base = null;        // full-extent layer {cells: Map, cell, at}
+    #base = null;        // full-extent layer {cells: Map, cell, at, built: its size then}
     #detail = null;      // finer layer for the zoomed-in bbox {cells, cell, bbox}
     #key = null;         // identity of the last applied view (skip same-view re-query)
     #req = 0;            // monotonic token so only the latest concurrent refresh commits
@@ -79,8 +79,12 @@ export class MapCache {
             d.cells.set(dKey, { ...o, count: (d.cells.get(dKey)?.count ?? 0) + 1 });
         }
         // Walking into new territory at the 5 m floor can blow the dot budget —
-        // rebuild the base once with a properly sized cell when it does.
-        if (base.cells.size > this.#targetDots * 3 && !this.#rebuildBusy) {
+        // rebuild the base once with a properly sized cell when it does. With
+        // many repeaters it may still be over the budget then (the cell is
+        // chosen by the area alone), so not again before it has doubled: this
+        // reads the whole capture.
+        if (base.cells.size > Math.max(this.#targetDots * 3, 2 * base.built)
+                && !this.#rebuildBusy && this.#model.ready) {
             this.#rebuildBusy = true;
             this.#base = null;
             const lv = this.#deps.lastView();
@@ -173,9 +177,9 @@ export class MapCache {
                     const cell = MapLod.cellMetersForLevel(
                         MapLod.levelForCellMeters(cellFor(s.minLat, s.maxLat, s.minLon, s.maxLon)));
                     const pts = await this.#model.gridObs(from, Infinity, (lat, lon) => MapLod.cellIndices(cell, lat, lon), null);
-                    this.#base = { cells: this.#cellsFrom(pts, cell), cell, at: Date.now() };
+                    this.#base = { cells: this.#cellsFrom(pts, cell), cell, at: Date.now(), built: pts.length };
                 } else {
-                    this.#base = { cells: new Map(), cell: 0, at: Date.now() };
+                    this.#base = { cells: new Map(), cell: 0, at: Date.now(), built: 0 };
                 }
                 this.#key = null;
                 // Packets that arrived while there was no base yet (startup race)

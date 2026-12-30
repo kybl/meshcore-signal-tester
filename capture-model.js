@@ -200,7 +200,10 @@ export class CaptureModel {
         if (!this.ready || !this.#waiting) return;
         const { epoch, ...batch } = this.#takeBuffers();
         const done = this.#store.putNow({ ...batch, totals: this.totalsProvider?.() })
-            .then(ok => { if (!ok) this.#putBack(batch, epoch); });
+            .then(ok => {
+                if (!ok) this.#putBack(batch, epoch);
+                else if (!this.#waiting) this.#failing = this.#lost;
+            });
         this.#writing = Promise.all([this.#writing, done]);
     }
 
@@ -222,7 +225,8 @@ export class CaptureModel {
     // the host still has. Returns the number of observations.
     saveAgain(sent) {
         const key = r => `${r.hash}|${r.rawId}|${r.time}`;
-        const waiting = new Set(this.#obsBuf.map(key)), sentWaiting = new Set(this.#sentBuf.map(key));
+        const sentKey = CaptureModel.sentKey;
+        const waiting = new Set(this.#obsBuf.map(key)), sentWaiting = new Set(this.#sentBuf.map(sentKey));
         for (const [hash, d] of this.#recent) {
             this.#hashBuf.push({ hash, firstSeen: d.firstSeen, type: d.type ?? null, meta: d.meta ?? null });
             for (const r of d.repeaters.values()) {
@@ -232,9 +236,13 @@ export class CaptureModel {
                 if (!waiting.has(key(obs))) this.#obsBuf.push(obs);
             }
         }
-        for (const r of sent) if (!sentWaiting.has(key(r))) this.#sentBuf.push(r);
+        for (const r of sent) if (!sentWaiting.has(sentKey(r))) this.#sentBuf.push(r);
         return this.#obsBuf.length;
     }
+
+    // Tells one outgoing-SNR reading from another. Not by the id: the host
+    // keeps them under the repeater's column, which may have a longer one.
+    static sentKey = r => `${r.label}|${r.time}`;
 
     // ---- full on-disk history (async) ---------------------------------------
     // Thin, intent-preserving delegates. They exist (rather than exposing the

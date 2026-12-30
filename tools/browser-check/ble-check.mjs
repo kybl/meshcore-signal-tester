@@ -76,6 +76,7 @@ class Radio {
         this.pin = 0;               // an ESP32 not paired yet: how long the user takes to enter the PIN (ms)
         this.linkUp = null;         // a promise the connection waits for
         this.pickMs = 0;            // how long the user takes to pick it from the list; null: closes the list (Android app)
+        this.away = false;          // out of range: it can't be connected (Android app)
         Object.assign(this, opts);
         this.log = [];              // { t, op: 'subscribe' | 'unsubscribe' | 'write', data, ack }
         this.subscribed = false;    // survives the connection, as on a paired radio
@@ -280,6 +281,7 @@ async function androidApp({ page, radio }) {
         },
         getDevices: id => done(id, [{ id: radio.address, name: radio.name }]),
         async connect(id) {
+            if (radio.away) return fail(id, 'NetworkError', 'GATT connect failed');
             let over;
             link = { over: new Promise(r => { over = r; }), end: over };
             await page.evaluate(() => { window.__linked = window.__capturing = true; });
@@ -831,7 +833,45 @@ const scenarios = {
             check('…but nothing would be connected again', await on(() => localStorage.getItem('capture')) === 'null');
             await on(async () => { window.__space(); await window.__mcApp.model.flush(); window.__mcApp._checkSaving(); });
             check('…until they are saved', await on(() => window.__capturing === false && !window.__mcApp.model.stuck));
+            // The screen goes off just when there is space again: the packets are
+            // saved at once, as Android may end the app now.
+            await w.connect(); await w.settled();
+            await on(async () => {
+                const { PacketStore } = await import(performance.getEntriesByType('resource').find(e => /packet-store\.js/.test(e.name)).name);
+                const was = PacketStore.prototype._write;
+                PacketStore.prototype._write = async () => false;
+                window.__space = () => { PacketStore.prototype._write = was; };
+            });
+            await w.packet(); await on(() => window.__mcApp.model.flush());
+            await w.disconnect(); await sleep(300);
+            const kept = await on(() => window.__capturing === true);
+            await on(() => window.__space()); await w.screen(false); await sleep(300);
+            await on(() => window.__mcApp._checkSaving());
+            check('…also if that happens as the screen goes off', kept && await on(() => window.__capturing === false && !window.__mcApp.model.stuck));
             check('no errors', !w.errors.length && !w.dialogs.some(d => d), [...w.errors, ...w.dialogs].join(' | '));
+        }, { android: true });
+    },
+
+    async 'the Android app: another way to connect after a loss'(check) {
+        await world(new Radio(), async w => {
+            const on = (fn, ...args) => w.page.evaluate(fn, ...args);
+            await on(() => { window.__mcApp._autoReconnect = true; window.__mcMakeWifiPort = () => ({}); });
+            await w.connect(); await w.settled();
+            w.radio.away = true;
+            await w.drop();
+            const lost = await w.says('Reconnecting…');
+            await w.page.click('#connectWifiBtn', { timeout: 3000 });
+            // The user looks up the address in another app. The radio is back by then.
+            await w.screen(false);
+            w.radio.away = false;
+            await w.screen(true); await sleep(1500);
+            check('the radio lost isn\'t connected behind the user\'s back', lost && await w.status() === 'Disconnected' && w.radio.count('subscribe') === 1
+                && await w.page.isVisible('#wifiModal'), `${lost}, ${await w.status()}, connected ${w.radio.count('subscribe')}×`);
+            await w.page.click('#wifiModalCancel', { timeout: 3000 });
+            const ok = await w.connect() && await w.contacts();
+            await w.drop();
+            check('…but the next loss is made good again', ok && await w.connected(9000) && w.radio.count('subscribe') === 3, `${ok}, ${await w.status()}, connected ${w.radio.count('subscribe')}×`);
+            check('no errors', !w.errors.length && !w.dialogs.length, [...w.errors, ...w.dialogs].join(' | '));
         }, { android: true });
     },
 
@@ -930,6 +970,39 @@ const scenarios = {
             await sleep(5300);
             check('Cancel ends the wait, nothing is sent later', down && w.radio.log.length === before, `disconnected ${down}, ${w.radio.log.length - before} more operations`);
             check('the next connection works', await w.connect());
+        });
+    },
+
+    // The Bluetooth of an nRF52 is a task of its own: it keeps the link when the
+    // radio's firmware hangs.
+    async 'a radio that falls silent while it is connected'(check) {
+        await world(new Radio(), async w => {
+            await w.page.clock.install();
+            await w.open();
+            await w.connect(); await w.settled();
+            // (the radio answers in real time)
+            const pass = async s => { for (; s > 0; s -= 10) { await w.page.clock.runFor(10000); await sleep(80); } };
+            const fine = async () => /^Connected \(/.test(await w.status()) && !await w.alarm();
+            await pass(300);
+            check('nothing to be heard for 5 minutes: it stays connected', await fine(), await w.status());
+            await w.page.clock.fastForward(600000);
+            const after = await fine();
+            await pass(100);
+            check('…also if the page couldn\'t do anything for 10 minutes', after && await fine(), `${after}, ${await w.status()}`);
+            const hellos = w.radio.count('write', 1);
+            w.radio.deafTo = () => true;
+            await pass(80);
+            const patient = await fine();
+            await pass(20);
+            check('no answer to anything for 90 s: disconnected, with an alarm', patient && await w.status() === 'Disconnected' && await w.alarm(), `${patient}, ${await w.status()}`);
+            check('…after it was greeted again in vain', w.radio.count('write', 1) - hellos >= 3, `${w.radio.count('write', 1) - hellos}×`);
+            await w.page.click('#disconnectAlarmClose');
+            await pass(100);
+            check('…only once', !await w.alarm() && await w.status() === 'Disconnected', await w.status());
+            w.radio.deafTo = null; w.radio.ignore = 1;
+            await w.pick(); await pass(20);
+            check('…and the next connection may take its time', await fine(), await w.status());
+            check('no errors', !w.errors.length && !w.dialogs.length, [...w.errors, ...w.dialogs].join(' | '));
         });
     },
 

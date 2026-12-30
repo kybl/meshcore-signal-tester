@@ -13,7 +13,8 @@ an agent/local tool, not a shipped artifact.
 
 - **Live USB/WiFi capture** — there's no device; data is injected via CSV
   import (timestamps are relative to `now()` so the recent-window sort key is
-  deterministic).
+  deterministic). Only for a few checks `fixes-check.mjs` puts a stand-in for a
+  repeater or a companion behind the serial port.
 - **Bluetooth with a real radio** — `ble-check.mjs` uses an emulated one (see
   below). Pairing, radio range and timing, and the Android app's own Bluetooth
   code need a device.
@@ -41,8 +42,9 @@ Later additions: a saved capture is deleted only after a second question, one
 that the browser deletes during the capture raises an alarm and is saved again,
 a full storage costs no more packets than necessary and an export then contains
 those that couldn't be saved, two tabs never share a capture, packets get no
-outdated position of the phone or computer, and a USB radio plugged in again
-waits for Android's permission.
+outdated position of the phone or computer, a USB radio plugged in again waits
+for Android's permission, a repeater writes its packet log only while the app
+reads it, and a device that falls silent counts as disconnected.
 
 `ble-check.mjs` puts a fake companion radio behind Chromium's Web Bluetooth (the
 DevTools domain `BluetoothEmulation`) and watches what the app sends it: that
@@ -52,11 +54,13 @@ the next one, that a radio not paired yet connects once its PIN is entered, that
 no two writes overlap, that the picker offers radios with a name of their own,
 that packets get the radio's position only while its GPS fix is current, and
 that after "Restart device" there is one connection again, or none if the user
-disconnects meanwhile. Some scenarios run the Android app's page:
+disconnects meanwhile, and that a radio which falls silent counts as
+disconnected. Some scenarios run the Android app's page:
 `native-bridge.js`, with a stand-in for the native code behind it. They check
 that a capture goes on with the screen off (packets are saved, nothing is
-drawn), that a page replacing one that has died gets the radio back, and that
-the app isn't let go while packets wait for space on a full storage. The script
+drawn), that a page replacing one that has died gets the radio back, that a
+radio that was lost isn't reconnected while the user chooses another one, and
+that the app isn't let go while packets wait for space on a full storage. The script
 imitates two habits of Chrome the emulation lacks: frames go to the object that
 made the subscription, and a write is refused while another one is under way.
 Pass part of a scenario's name to run only that one; `APP_ROOT=<dir>` runs it on

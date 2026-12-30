@@ -177,6 +177,32 @@ test('what persistNow fails to write is left to the next flush', async () => {
     assert.deepEqual([wrote('putHashesMerge'), wrote('putObs'), wrote('putSent')], [[['h']], [[1, 3]], [[2]]]);
 });
 
+test('packets waiting because the disk is full may also be written by persistNow', async () => {
+    const store = stubStore();
+    let full = true;
+    store.putObs = () => Promise.resolve([]);
+    store.putNow = () => Promise.resolve(!full);
+    const m = model({ store, flushMs: 60_000 });
+    await m.open('db');
+    m.bufferObservation({ time: 1, hash: 'h', rawId: '5E' });
+    await m.flush();
+    assert.equal(m.stuck, true);
+    m.persistNow();
+    await tick(0);
+    assert.equal(m.stuck, true, 'still full');
+    full = false;
+    m.persistNow();
+    await tick(0);
+    assert.equal(m.stuck, false, 'nothing is waiting any more');
+    m.bufferObservation({ time: 2, hash: 'h', rawId: '5E' });
+    await m.flush();
+    assert.equal(m.stuck, true);
+    m.persistNow();
+    m.bufferObservation({ time: 3, hash: 'h', rawId: '5E' });
+    await tick(0);
+    assert.equal(m.stuck, true, 'the next flush will tell');
+});
+
 test('a batch whose write fails (disk full, quota) is retried until it works', async () => {
     const store = stubStore();
     let fail = 0;
@@ -266,9 +292,9 @@ test('the browser has deleted the data: what memory still holds is written again
     m.recentSet('b', { firstSeen: 9, repeaters: new Map([['5E', entry(b1)]]) });
     store.onLost();
     m.bufferObservation(b1, { hash: 'b', firstSeen: 9, type: null, meta: null });    // …of which this one is waiting anyway
-    m.bufferSent({ time: 7, snr: 1, rawId: '5E' });
-    let saved;
-    m.onBack = deleted => { saved = deleted && m.saveAgain([{ time: 4, snr: 2, rawId: '8A' }, { time: 7, snr: 1, rawId: '5E' }]); m.flush(); };
+    m.bufferSent({ time: 7, snr: 1, rawId: '5E9F12', label: '5E9F12' });
+    let saved;                                       // (the host has it under the column's id)
+    m.onBack = deleted => { saved = deleted && m.saveAgain([{ time: 4, snr: 2, rawId: '8A', label: '8A' }, { time: 7, snr: 1, rawId: '5E9F12AB', label: '5E9F12' }]); m.flush(); };
     store.onBack(true);
     await tick(10);
     assert.equal(saved, 3);

@@ -146,6 +146,29 @@ console.log('\nMeshCore Signal Tester — 1.3.2 fix checks\n');
     await ctx.close();
 }
 
+// ---- "Active" when Display reaches back further than memory does --------------
+{
+    const ctx = await browser.newContext();
+    await ctx.clock.install();
+    const { page, errors } = await openPage(ctx, base);
+    await page.evaluate(async () => {
+        const a = window.__mcApp;
+        a.windows.frozenAt = null;                                 // (as while connected)
+        for (const min of [170, 130, 100, 30, 1]) a._ingestPacket('w' + min, '5E', 'Flood Advert', '00', 5, -90, {}, null, { source: 'debug', timestamp: Date.now() - min * 60e3 });
+        await a.model.flush(); a.cleanup();
+    });
+    const active = async () => { await ctx.clock.runFor(11000); return page.textContent('#activeHashes'); };
+    const seen = [await active()];
+    await page.selectOption('#hideSelect', '10800'); await ctx.clock.runFor(500); await page.waitForTimeout(500);
+    seen.push(await page.textContent('#activeHashes'), await active());
+    await ctx.clock.fastForward(3600000); seen.push(await active());
+    await page.selectOption('#hideSelect', '900'); await ctx.clock.fastForward(4200000); seen.push(await active());
+    await page.selectOption('#hideSelect', '10800'); seen.push(await active());
+    check('Active counts the packets of a longer Display window from disk, also as time goes on', seen.join() === '1,5,5,3,0,2', seen.join());
+    check('no page errors (Active)', errors.length === 0, errors.join(' | '));
+    await ctx.close();
+}
+
 // ---- 15: discover rows keep their type across import; detail doesn't decode ----
 {
     const ctx = await browser.newContext();
@@ -647,8 +670,14 @@ console.log('\nMeshCore Signal Tester — 1.3.2 fix checks\n');
     };
     const live = n => { for (let i = 0; i < n; i++) window.__mcApp._ingestPacket('h' + performance.now() + i, '5E', 'Flood Advert', '00', 5, -90, {}, null, { source: 'debug' }); };
     const first = await start([], page => page.evaluate(live, 3));
-    let r = await start([true]);
+    let r = await start([true], page => page.evaluate(async live => {
+        eval(`(${live})`)(2);
+        window.dispatchEvent(new Event('beforeunload', { cancelable: true }));
+        await new Promise(r => setTimeout(r, 300));
+        return { early: await window.__mcApp.model.countHashes() };
+    }, live.toString()));
     check('packets that came in right before the page was left are saved', r.asked.length === 1 && r.rx === 3 && r.saved === 3, JSON.stringify(r));
+    check('…as that begins before the page goes away', r.early === 5, JSON.stringify(r));
     r = await start([false, false]);
     check('saved data declined, but not to be deleted: a second question, and it stays', r.asked.length === 2 && /for good/.test(r.asked[1]) && r.dbs.includes(first.id) && r.rx === 0, JSON.stringify(r));
     r = await start([false, true]);
@@ -759,6 +788,44 @@ console.log('\nMeshCore Signal Tester — 1.3.2 fix checks\n');
     check('database closed: what is in memory stays there, can be exported, and is saved later', r.numbers === '5,5,6,6' && /still in memory/.test(r.asked[2]), JSON.stringify(r));
     check('…nothing can be imported meanwhile', /^Can't import now/.test(r.asked[3]) && r.asked.length === 4, JSON.stringify(r));
 
+    r = await start([false, true, true], page => page.evaluate(async () => {
+        const a = window.__mcApp, t = await window.__tools();
+        t.packets(3, 2, 1); await a.model.flush(); await t.export();
+        const was = a.model.obsForHash; let n = 0;
+        a.model.obsForHash = function (h) { if (++n === 2) { t.close(); return []; } return was.call(this, h); };
+        await t.import();
+        a.model.obsForHash = was;
+        await t.reopen();
+        return { numbers: [a.totalRxCount, await t.saved()].join() };
+    }));
+    check('…also when it is closed in the middle of an import: no packet comes in twice', r.numbers === '3,3' && /^Can't import now/.test(r.asked.at(-1)), JSON.stringify(r));
+
+    r = await start([false, true], page => page.evaluate(async () => {
+        const a = window.__mcApp, t = await window.__tools();
+        t.packets(12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1); await a.model.flush();
+        t.refuse('obs', 'hashes', 'sent', 'kv'); t.packets(0);
+        const was = a.model.eachObs;                                // (a big capture takes its time)
+        a.model.eachObs = async function (...args) { await t.wait(400); return was.apply(this, args); };
+        const rows = await t.export();
+        a.model.eachObs = was;
+        await t.wait(400); t.refuse(); await a.model.flush();
+        return { numbers: [rows.length, rows.filter(l => l.includes(',Flood Advert,')).length, await t.saved()].join() };
+    }));
+    check('storage full just as an export begins: the export has everything', r.numbers === '13,13,10', JSON.stringify(r));
+
+    // The reply of a node that is known by a longer id than the reply has.
+    r = await start([false, true, true], page => page.evaluate(async () => {
+        const a = window.__mcApp, t = await window.__tools();
+        a._ingestPacket('t0', '5E9F12AB', 'Flood Advert', '00', 5, -90, {}, null, { source: 'debug' }); await a.model.flush();
+        t.close();
+        const [col, label] = [a._resolveColReadonly('5E9F12'), '5E9F12'], sent = { time: Date.now(), snr: 6, label, lat: null, lon: null };
+        a._sentSnrHistory.push({ ...sent, col }); a.model.bufferSent({ ...sent, rawId: label });
+        const rows = (await t.export()).filter(l => l.includes(',SentSNR,')).length;
+        await t.reopen();
+        return { col, rows };
+    }));
+    check('database closed: an outgoing-SNR reading is exported once', r.col === '5E9F12AB' && r.rows === 1, JSON.stringify(r));
+
     r = await start([false, true], page => page.evaluate(async live => {
         eval(`(${live})`)(3); await window.__mcApp.model.flush();
         await window.__mcApp.model.pruneOlderThan(Date.now() + 1000);
@@ -845,8 +912,10 @@ console.log('\nMeshCore Signal Tester — 1.3.2 fix checks\n');
     await page.click('#enableLocationBtn'); got.push(await calls());
     check('…an approximate one doesn\'t, and a button asks for the precise one', got.join(' | ') === 'none ⚠ position ±2 km | askPrecise', got.join(' | '));
     await page.evaluate(() => { window.__precise = true; });
-    await fix(50.2, 1600); got.splice(0, 9, await now(page), await page.isVisible('#enableLocationBtn'), await page.textContent('#locationStatus'));
-    check('…without the button if that is allowed, but there is no GPS', /^none ⚠ position ±2 km \| false \| The position is known only to ±1\.6 km/.test(got.join(' | ')), got.join(' | '));
+    await hide(page, true); await hide(page, false); got.splice(0, 9, await calls());
+    check('…which may also be allowed in Android\'s settings', got[0] === 'startUpdates', got[0]);
+    await fix(50.2, 1600); got.splice(0, 9, await now(page), await page.isVisible('#enableLocationBtn'), await page.textContent('#locationStatus'), await calls());
+    check('…without the button if that is allowed, but there is no GPS', /^none ⚠ position ±2 km \| false \| The position is known only to ±1\.6 km.* \| startUpdates$/.test(got.join(' | ')), got.join(' | '));
     await page.evaluate(() => window.__mcGeoError(2, 'Location is turned off on this phone')); await calls();
     await ctx.clock.fastForward(31000);
     check('…and after an error the app asks for the position again by itself', await calls() === 'startUpdates');
@@ -880,6 +949,11 @@ console.log('\nMeshCore Signal Tester — 1.3.2 fix checks\n');
     await move(50.1); await ctx.clock.fastForward(600000); await move(50.2, 20000); got.splice(0, 9, await over(100, 25));
     check('…or knows it only roughly all of a sudden', got[0] === '50.1000 | 50.1000 | none ⚠ position 12 min old', got[0]);
     check('no page errors (position, browser)', errors.length === 0, errors.join(' | '));
+    await ctx.close();
+    await inBrowser();
+    await move(50.1, 5000); got.splice(0, 9, await over(600)); await hide(page, true); await ctx.clock.fastForward(60000);
+    await hide(page, false); await move(50.1, 5000); got.push(await over(600));
+    check('…but one that is never known any better keeps its position, also after a look at another tab', got.join(' | ') === Array(4).fill('50.1000').join(' | '), got.join(' | '));
     await ctx.close();
 
     await inBrowser({ userAgent: 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Mobile Safari/537.36' });
@@ -966,18 +1040,7 @@ console.log('\nMeshCore Signal Tester — 1.3.2 fix checks\n');
         out.afterCancel = document.getElementById('statusText').textContent;
         await pr;
         out.slowClosed = slow.closed; out.serialAfter = !!app.serialPort;
-        // 3) A silent WiFi companion is dropped by the watchdog
-        const w = mkPort({ wifi: true });
-        app._serialBtnKind = 'wifi';
-        app.serialPort = w; app.conn.beginAttempt('serial'); app.conn.setMode('companion'); app.conn.finalise();
-        app.device = { kind: 'serial' };
-        let dropped = 0; const od = app.onDisconnected.bind(app); app.onDisconnected = () => { dropped++; od(); };
-        app._playDisconnectAlarm = () => {}; app._showDisconnectAlarm = () => {};
-        app._startWifiWatchdog(w);
-        app._lastRxAt -= 91000;
-        await new Promise(r => setTimeout(r, 10500));
-        out.wifiDropped = dropped; out.wifiClosed = w.closed;
-        // 4) Position from the radio: the age of its GPS fix is known before the contact list comes in
+        // 3) Position from the radio: the age of its GPS fix is known before the contact list comes in
         const send = app._sendFrame, order = [], u = mkPort();
         const reply = (...b) => setTimeout(() => app.handlePayload(Uint8Array.from(b)), 20);
         app._sendFrame = async b => {
@@ -991,7 +1054,7 @@ console.log('\nMeshCore Signal Tester — 1.3.2 fix checks\n');
         await app._finishCompanionConnect(u);
         out.usbOrder = order.join(); out.usbCollecting = app._collecting; out.usbLat = app._myLocation().lat;
         app.onDisconnected(); app._sendFrame = send; app._locSource = 'phone';
-        // 5) Android: a USB radio that was unplugged and is back waits for the user's permission
+        // 4) Android: a USB radio that was unplugged and is back waits for the user's permission
         const alarms = [], state = () => document.getElementById('statusText').textContent;
         app._playDisconnectAlarm = () => { alarms.push('sound'); }; app._showDisconnectAlarm = () => { alarms.push('disconnected'); };
         app.quickConnect = () => app.quickConnectSerial({ id: 'serial:239A:8029', usbVendorId: 0x239a, usbProductId: 0x8029 }, { auto: true });
@@ -1012,12 +1075,100 @@ console.log('\nMeshCore Signal Tester — 1.3.2 fix checks\n');
     });
     check('auto-reconnect to a device that does not answer shows no dialog', dialogs.length === 0, JSON.stringify({ r, dialogs }));
     check('Cancel while a port is opening: status Disconnected, port closed once open', /Disconnected/.test(r.afterCancel) && r.slowClosed === 1 && !r.serialAfter, JSON.stringify(r));
-    check('a WiFi companion silent for 90 s is treated as dropped', r.wifiDropped === 1 && r.wifiClosed >= 1, JSON.stringify(r));
     check('USB/WiFi, position from the radio: its GPS is checked before the contact list', r.usbOrder === '20,22,66,4' && r.usbCollecting && r.usbLat === null, JSON.stringify(r));
     check('a USB radio plugged in again: the reconnect waits for the permission, with an alarm', r.usbAsked === 'Waiting for USB access… | USB access needed | sound', r.usbAsked);
     check('…and ends if it is refused', r.usbDenied === 'Disconnected | false | sound,disconnected', r.usbDenied);
     check('…but goes on quietly while the radio is unplugged', r.usbAbsent === 'Reconnecting… | true | ', r.usbAbsent);
     check('no page errors (connection fixes)', errors.length === 0, errors.join(' | '));
+    await ctx.close();
+}
+
+// ---- USB and WiFi: a repeater's packet log; a device that falls silent ----------
+{
+    const ctx = await browser.newContext();
+    await ctx.clock.install();
+    const { page, errors, dialogs } = await openPage(ctx, base);
+    // The device at the other end of the port: a repeater (after the firmware's
+    // simple_repeater/main.cpp and CommonCLI.cpp), or a companion.
+    await page.evaluate(() => {
+        const enc = new TextEncoder(), dec = new TextDecoder();
+        window.__plug = kind => {
+            const d = window.__d = { up: true, logging: false, log: [], got: [], frames: 0, closed: 0 }, queue = [];
+            let read = null, line = '';
+            const send = value => { if (read) { read({ value, done: false }); read = null; } else queue.push(value); };
+            d.say = text => send(enc.encode(text + '\r\n'));
+            d.hears = n => { for (; n > 0 && d.logging; n--) d.log.push('12:34:56 - 1/6/2026 U: RX, len=22 (type=2, route=D, payload_len=20) SNR=13 RSSI=-5 score=1000 [C7 -> 43]'); };
+            const run = c => {
+                d.got.push(c);
+                if (c === 'log start') { d.logging = true; return '   logging on'; }
+                if (c === 'log stop') { d.logging = false; return '   logging off'; }
+                if (c === 'log erase') { d.log = []; return '   log erased'; }
+                if (c === 'log') { d.log.forEach(d.say); return '   EOF'; }
+                return c === 'ver' ? 'v1.19.0' : c === 'neighbors' ? '-none-' : 'Unknown command';
+            };
+            const receive = bytes => {
+                if (bytes[0] === 0x3c) d.frames++;
+                if (!d.up) return;
+                if (kind !== 'repeater') {
+                    const f = bytes[3] === 1 ? [5, 1, 22, 22, ...Array(32).fill(7), ...Array(20).fill(0), 8, 8, 0x41] : [1, 1];
+                    return send(Uint8Array.from([0x3e, f.length, 0, ...f]));
+                }
+                for (const ch of dec.decode(bytes)) {
+                    if (ch !== '\r') { line += ch; continue; }
+                    const c = line.replace(/[^\x20-\x7e]/g, ''); line = '';
+                    d.say(c); d.say('  -> ' + run(c));
+                }
+            };
+            window.__mcApp.connectToSerialPort({
+                getInfo: () => ({ wifi: kind === 'WiFi' }), open: async () => {}, close: async () => { d.closed++; d.up = false; }, addEventListener() {}, removeEventListener() {},
+                readable: { getReader: () => ({ read: () => queue.length ? Promise.resolve({ value: queue.shift(), done: false }) : new Promise(r => { read = r; }), releaseLock() {} }) },
+                writable: { getWriter: () => ({ write: async b => { setTimeout(() => receive(b), 5); }, releaseLock() {} }) },
+            });
+        };
+    });
+    const pass = s => ctx.clock.runFor(s * 1000);
+    const plug = async kind => { await page.evaluate(k => window.__plug(k), kind); await pass(6); };
+    const status = () => page.textContent('#statusText');
+    const device = (fn, arg) => page.evaluate(`(${fn})(window.__d, ${JSON.stringify(arg)})`);
+    const hears = async n => { const was = +await page.textContent('#totalRx'); await device((d, n) => d.hears(n), n); await pass(6); return +await page.textContent('#totalRx') - was; };
+    const sent = (command, from = 0) => device((d, [c, from]) => d.got.slice(from).filter(x => x === c).length, [command, from]);
+    const cli = async c => { await page.fill('#cliInput', c); await page.press('#cliInput', 'Enter'); await pass(6); };
+
+    await plug('repeater');
+    const before = [await status(), await hears(3)].join();
+    await device(d => { d.logging = false; }); await pass(3);
+    const after = await hears(2);
+    check('a repeater that has restarted by itself has its packet log turned on again', before === 'Connected (repeater),3' && after === 2, `${before} | ${after}`);
+    const from = await device(d => d.got.length); await pass(30);
+    check('…an empty log isn\'t erased (a packet may come in just then)', await sent('log', from) >= 10 && await sent('log erase', from) === 0, `${await sent('log', from)} read, ${await sent('log erase', from)} erased`);
+    await device(d => { d.log = ['something the app doesn\'t know']; }); await pass(65);
+    check('…but one with nothing known in it is, after a while', await device(d => d.log.length) === 0);
+    await cli('log stop');
+    const off = [await hears(1), await device(d => d.logging)].join();
+    await cli('log start'); await device(d => { d.logging = false; }); await pass(3);
+    const on = await hears(1);
+    check('…"log stop" in the console holds until "log start"', off === '0,false' && on === 1 && dialogs.length === 1, `${off} | ${on} | ${dialogs.length} questions`);
+    await device(d => { d.hears(1); }); await page.click('#disconnectBtn'); await pass(2);
+    const left = await device(d => [d.logging, d.log.length, d.closed].join());
+    check('Disconnect turns the log off, or the repeater would fill its memory with it', left === 'false,0,1' && await status() === 'Disconnected', left);
+    await plug('repeater');
+    await device(d => { d.hears(1); d.say('12:34:56 - 1/6/2026 U RAW: 1501AB112233445566778899'); }); await pass(1);
+    const build = await device(d => [d.logging, d.log.length].join()), rx = await page.textContent('#totalRx');
+    await device(d => { d.say('12:34:56 - 1/6/2026 U RAW: 1501AB1122334455667788AA'); d.say('12:34:56 - 1/6/2026 U: RX, len=12 (type=5, route=F, payload_len=9) SNR=13 RSSI=-5 score=1000 time=100 hash=1122334455667788'); }); await pass(3);
+    check('…so does a build that prints the packets at once, which are taken in', build === 'false,0' && +await page.textContent('#totalRx') === +rx + 1, `${build} | ${rx} → ${await page.textContent('#totalRx')}`);
+    await page.click('#disconnectBtn'); await pass(2);
+
+    for (const kind of ['repeater', 'USB companion', 'WiFi']) {
+        await plug(kind); await pass(60);
+        const out = [];
+        await ctx.clock.fastForward(600000); await pass(30); out.push(await status());    // (as after a dialog that was open for long)
+        const frames = await device(d => { d.up = false; return d.frames; });
+        for (const s of [80, 20]) { await pass(s); out.push(await status()); }
+        out.push(await device(d => d.closed), await device((d, n) => d.frames > n, frames));
+        const name = `Connected (${kind === 'repeater' ? kind : 'companion'})`;
+        check(`${kind}: a device that is silent for 90 s counts as disconnected`, out.join() === [name, name, 'Disconnected', 1, kind !== 'repeater'].join(), out.join());
+    }
+    check('no page errors (USB and WiFi)', errors.length === 0, errors.join(' | '));
     await ctx.close();
 }
 

@@ -80,6 +80,44 @@ test('dropHashes: decrements, clamps, and reports a page falling off the end', (
     assert.equal(t.pageCount, 1);
 });
 
+test('recount: packets that have left the Display window don\'t count any more', async () => {
+    const hashes = [6, 5, 4, 3, 2, 1].map(t => ({ hash: 'h' + t, firstSeen: t }));
+    const model = stubModel({ hashes, obs: new Map(hashes.map(h => [h.hash, [{ hash: h.hash, rawId: 'A', time: h.firstSeen }]])) });
+    const inWindow = from => hashes.filter(h => h.firstSeen >= (from ?? 0));
+    model.countHashes = async from => inWindow(from).length;
+    model.pageHashes = async (offset, limit, from) => inWindow(from).slice(offset, offset + limit);
+    const { state, deps } = makeDeps();
+    const t = new TableCache(model, { pageSize: 2, ...deps });
+    state.cutoff = 1;
+    await t.loadPage(2, true);
+    assert.deepEqual([t.hashCount, t.pageCount, t.page], [6, 3, 2]);
+    state.cutoff = 3;
+    assert.equal(await t.recount(), true, 'the last page is gone');
+    assert.deepEqual([t.hashCount, t.pageCount], [4, 2]);
+    hashes.unshift({ hash: 'h7', firstSeen: 7 });    // (the count had missed one)
+    await t.loadPage(1);
+    const waiting = [{ hash: 'h8', firstSeen: 8 }];  // (not written yet)
+    model.flush = async () => { hashes.unshift(...waiting.splice(0)); };
+    assert.equal(await t.recount(), false);
+    assert.deepEqual([t.hashCount, t.pageCount], [6, 3]);
+    // A page load meanwhile has the last word.
+    let release;
+    model.countHashes = () => new Promise(r => { release = () => r(1); });
+    const counting = t.recount();
+    await new Promise(r => setImmediate(r));
+    model.countHashes = async from => inWindow(from).length;
+    await t.loadPage(0);
+    release();
+    assert.equal(await counting, false);
+    assert.equal(t.hashCount, 6);
+    // With a filter on, the pages are those of the filter.
+    state.msgFilter = 'a';
+    await t.loadPage(0, true);
+    state.cutoff = 7;
+    assert.equal(await t.recount(), false);
+    assert.deepEqual([t.hashCount, t.filterTotal, t.pageCount], [2, 4, 2]);
+});
+
 test('narrowKeyChanged fires once per key change', () => {
     const { state, deps } = makeDeps();
     const t = new TableCache(stubModel(), { pageSize: 10, ...deps });

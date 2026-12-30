@@ -66,6 +66,19 @@ test('finalise clears the pending surprise gate and teardown intent', () => {
     assert.equal(c.lastDropWasSurprise, false, 'fresh connection clears it');
 });
 
+test('a surprise drop is forgotten once the user connects something themselves', () => {
+    const c = new ConnectionState();
+    c.beginAttempt('ble'); c.finalise(); c.drop();
+    c.forgetDrop();
+    assert.equal(c.lastDropWasSurprise, false);
+    c.beginAttempt('serial');
+    c.drop();                                                  // that attempt came to nothing
+    assert.equal(c.lastDropWasSurprise, false);
+    c.beginAttempt('ble'); c.finalise();
+    assert.equal(c.drop(), true, 'the next one is a surprise again');
+    assert.equal(c.lastDropWasSurprise, true);
+});
+
 // ---- ReconnectController -------------------------------------------------------
 
 function fakeTimers() {

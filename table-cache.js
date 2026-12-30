@@ -149,6 +149,18 @@ export class TableCache {
         return this.#page > this.#pageCount - 1;
     }
 
+    // Packets leave a finite Display window as it moves on. The count doesn't
+    // notice: between loads it only grows. So ask the disk again. Returns the
+    // same as dropHashes. (The total of an active filter stays as it is.)
+    async recount() {
+        const seq = this.#loadSeq;
+        await this.#model.flush();
+        const n = await this.#model.countHashes(this.#deps.displayCutoff() || undefined);
+        if (seq !== this.#loadSeq) return false;   // a page load has counted meanwhile
+        if (this.#filteredTotal != null) { this.#hashCount = n; return false; }
+        return this.dropHashes(this.#hashCount - n);
+    }
+
     // True (once) when the combined filter key (repeater narrowing + message
     // filter) changed since the last load/check — the caller then repaginates
     // from page 0.

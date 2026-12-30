@@ -49,6 +49,10 @@ export class ConnectionState {
     // The user asked to disconnect — the upcoming drop is not a surprise.
     intendDisconnect() { this.#intentional = true; }
 
+    // The user is about to connect something themselves, so what was lost isn't
+    // to come back on its own any more.
+    forgetDrop() { this.#lastDropWasSurprise = false; }
+
     // The connection dropped (any cause, any phase). Resets the per-connection
     // state and answers: was this a SURPRISE the caller should react to
     // (alarm / auto-reconnect)? While a reconnect cycle owns recovery

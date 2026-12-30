@@ -10,7 +10,7 @@ import { MapControls } from './vendor/controls/MapControls.js?v=1';
 import { colsOverlap } from './column-key.js?v=2';
 import { formatWhen } from './time-windows.js?v=4';
 import { lonLatToTile, tileToLatLon } from './geo.js?v=1';
-import { PhonePosition } from './phone-position.js?v=2';
+import { PhonePosition, MAX_ERROR_M } from './phone-position.js?v=2';
 
 const PLANE_SIZE     = 100;   // world units, longest plane edge
 const MAX_HEIGHT     = 12;    // world units for strongest signal
@@ -591,9 +591,16 @@ export class Signal3DMap {
             this.startWatching();
         });
         document.addEventListener('visibilitychange', () => {
-            if (window.__MESHCORE_NATIVE__) this._pauseOrResumeWatch();
+            if (window.__MESHCORE_NATIVE__) { this._pauseOrResumeWatch(); if (!document.hidden) this._usePrecise(); }
             else if (document.hidden) this._phone.lost();   // a hidden page gets no positions
         });
+    }
+
+    // The updates go on to be approximate although the user has allowed the
+    // precise location meanwhile, in Android's settings: start them again. (The
+    // app does nothing if they are precise.)
+    _usePrecise() {
+        if (this._watchId != null && this._phone.rough && window.AndroidGeo?.hasPrecise?.()) window.AndroidGeo.startUpdates();
     }
 
     _showLocationButton(text = 'Enable location') {
@@ -660,6 +667,7 @@ export class Signal3DMap {
                 if (this.btnEl) this.btnEl.classList.add('hidden');
                 if (rough) {
                     this._setStatus(`The position is known only to ±${(accuracy / 1000).toFixed(1)} km. Is GPS turned on, and the precise location allowed?`);
+                    this._usePrecise();
                     return;
                 }
                 // Drop one-off GPS outliers (the ~200 m spikes) before they reach
@@ -667,7 +675,8 @@ export class Signal3DMap {
                 // dead-reckoned point (or null to hold) instead of the raw spike.
                 const fix = this._gpsAccept(latitude, longitude, accuracy, pos.timestamp || Date.now());
                 // Suddenly known only roughly: a computer is no longer near the WiFi networks it was found by.
-                if (this._gpsReject && accuracy > GPS_MAX_ACC) this._phone.lost(true);
+                // (But some are never known any better.)
+                if (this._gpsReject && accuracy > Math.max(MAX_ERROR_M, 2 * (this._gpsLast.accuracy || 0))) this._phone.lost(true);
                 if (!fix) return;
                 // Estimates don't make the position any newer. (The app says when
                 // a position was measured; a browser reports it when it changes.)
