@@ -241,14 +241,6 @@ async function main() {
     const modalOk = await waitUntil(() =>
         page.$eval('#loadingModal', el => el.classList.contains('hidden')).catch(() => false));
     check('loading modal is not stuck open after a Display change', modalOk);
-    await page.selectOption('#ttlSelect', '3600');     // Auto-remove = 1 h (fires its handler)
-    await page.waitForTimeout(600);
-    const disabledOpts = await page.$$eval('#hideSelect option', os => os.filter(o => o.disabled).map(o => o.value));
-    check('Auto-remove=1h disables longer Display options (3h/12h), keeps All',
-        disabledOpts.includes('10800') && disabledOpts.includes('43200') && !disabledOpts.includes('all'),
-        `disabled: ${JSON.stringify(disabledOpts)}`);
-    await page.selectOption('#ttlSelect', 'Infinity'); // restore
-    await page.waitForTimeout(400);
 
     // Trace detail: opening the trace row's signal cell must show the header
     // path as per-hop dB values, not hex "hashes".
@@ -278,6 +270,17 @@ async function main() {
         i.dispatchEvent(new Event('input', { bubbles: true }));
     });
     await waitUntil(async () => (await visRows()) > 50);
+
+    // Auto-remove. Last of the checks that use the imported rows: it really
+    // deletes the old ones, if the clean-up (every 10 s) comes by meanwhile.
+    await page.selectOption('#ttlSelect', '3600');     // Auto-remove = 1 h (fires its handler)
+    await page.waitForTimeout(600);
+    const disabledOpts = await page.$$eval('#hideSelect option', os => os.filter(o => o.disabled).map(o => o.value));
+    check('Auto-remove=1h disables longer Display options (3h/12h), keeps All',
+        disabledOpts.includes('10800') && disabledOpts.includes('43200') && !disabledOpts.includes('all'),
+        `disabled: ${JSON.stringify(disabledOpts)}`);
+    await page.selectOption('#ttlSelect', 'Infinity'); // restore
+    await page.waitForTimeout(400);
 
     // 4) Clear data empties the table and resets the counter.
     await page.getByText('Clear data', { exact: false }).first().click();

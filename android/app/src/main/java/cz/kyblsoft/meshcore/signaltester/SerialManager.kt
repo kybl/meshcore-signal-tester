@@ -55,6 +55,11 @@ class SerialManager(private val context: Context, private val js: JsApi) {
     private var permReqId: String? = null
     private var receiverRegistered = false
 
+    // The re-plugged device that askAgain() has asked about, and whether the
+    // answer was no.
+    private var askedPortId: String? = null
+    private var denied = false
+
     private fun portIdFor(device: UsbDevice): String = device.deviceName
 
     // Recognise a device via the built-in probe table, falling back to a plain
@@ -113,6 +118,10 @@ class SerialManager(private val context: Context, private val js: JsApi) {
             js.resolve(reqId, true, portInfo(device).toString())
             return
         }
+        askPermission(reqId, device)
+    }
+
+    private fun askPermission(reqId: String, device: UsbDevice) {
         ensureReceiver()
         permReqId = reqId
         val flags = if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
@@ -122,11 +131,38 @@ class SerialManager(private val context: Context, private val js: JsApi) {
         usbManager.requestPermission(device, pi)
     }
 
+    // ---- askAgain: a device that was unplugged and is back ------------------
+
+    // Android forgets the permission when a device is unplugged, so an automatic
+    // reconnect has to wait until the user has given it again. Ask for it, once
+    // each time the device is plugged in. Tells how that stands: "asked" (just
+    // now), "waiting" (for the answer), "denied", or "absent" (nothing to ask).
+    // [JsApi.usbChanged] follows when the device appears and when the user answers.
+    fun askAgain(reqId: String, vendorId: Int, productId: Int) {
+        ensureReceiver()
+        val device = availableDrivers().map { it.device }.firstOrNull {
+            it.vendorId == vendorId && it.productId == productId && !usbManager.hasPermission(it)
+        }
+        val state = when {
+            device == null -> "absent"
+            portIdFor(device) == askedPortId -> if (denied) "denied" else "waiting"
+            permReqId != null -> "waiting"   // for the answer to requestPermission()
+            else -> {
+                askedPortId = portIdFor(device)
+                denied = false
+                askPermission(ASK_AGAIN, device)
+                "asked"
+            }
+        }
+        js.resolve(reqId, true, JSONObject.quote(state))
+    }
+
     private fun ensureReceiver() {
         if (receiverRegistered) return
         receiverRegistered = true
         val filter = IntentFilter(ACTION_USB_PERMISSION).apply {
             addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+            addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
         }
         if (Build.VERSION.SDK_INT >= 33) {
             context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
@@ -151,7 +187,10 @@ class SerialManager(private val context: Context, private val js: JsApi) {
                     permReqId = null
                     val device = usbDeviceFrom(intent)
                     val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
-                    if (granted && device != null) {
+                    if (reqId == ASK_AGAIN) {
+                        denied = !granted
+                        js.usbChanged()
+                    } else if (granted && device != null) {
                         js.resolve(reqId, true, portInfo(device).toString())
                     } else {
                         // Matches the web app: user denial = NotFoundError.
@@ -160,8 +199,13 @@ class SerialManager(private val context: Context, private val js: JsApi) {
                 }
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> {
                     val device = usbDeviceFrom(intent) ?: return
+                    if (portIdFor(device) == askedPortId) {   // (the system closes its question)
+                        askedPortId = null
+                        if (permReqId == ASK_AGAIN) permReqId = null
+                    }
                     if (portIdFor(device) == openPortId) main.post { handleDisconnect(portIdFor(device)) }
                 }
+                UsbManager.ACTION_USB_DEVICE_ATTACHED -> js.usbChanged()
             }
         }
     }
@@ -291,5 +335,6 @@ class SerialManager(private val context: Context, private val js: JsApi) {
     companion object {
         private const val ACTION_USB_PERMISSION = "cz.kyblsoft.meshcore.signaltester.USB_PERMISSION"
         private const val WRITE_TIMEOUT_MS = 2000
+        private const val ASK_AGAIN = "askAgain"   // as a request id: the question came from askAgain()
     }
 }

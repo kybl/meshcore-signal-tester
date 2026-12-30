@@ -164,28 +164,95 @@ test('what persistNow fails to write is left to the next flush', async () => {
     m.bufferSent({ time: 2 });
     m.persistNow();
     m.bufferObservation({ time: 3, hash: 'h', rawId: '5E' });
+    await tick(0);
+    assert.equal(m.stuck, false, 'the next flush will tell');
     await tick(30);
     const wrote = kind => store.calls.filter(c => c[0] === kind).map(c => c[1].map(r => r.time ?? r.hash));
     assert.deepEqual([wrote('putHashesMerge'), wrote('putObs'), wrote('putSent')], [[['h']], [[1, 3]], [[2]]]);
 });
 
-test('a batch whose write fails (quota) is retried, not lost — and only a few times', async () => {
+test('a batch whose write fails (disk full, quota) is retried until it works', async () => {
     const store = stubStore();
-    let fail = 1;
-    store.putObs = r => { store.calls.push(['putObs', r.length]); return Promise.resolve(fail-- > 0 ? [] : r); };
+    let fail = 0;
+    const written = [];
+    store.putObs = r => { if (fail-- > 0) return Promise.resolve([]); for (const o of r) written.push(o.time); return Promise.resolve(r); };
     const m = new CaptureModel({ store, flushMs: 5 });
     await m.open('db');
     m.bufferObservation({ time: 1, hash: 'a' });
     m.bufferObservation({ time: 2, hash: 'b' });
-    await m.flush();                          // fails → re-queued
-    await m.flush();                          // succeeds
-    assert.deepEqual(store.calls.filter(c => c[0] === 'putObs').map(c => c[1]), [2, 2]);
-
-    // A store that keeps failing: the records are dropped after the retry cap.
-    store.calls.length = 0; fail = Infinity;
+    fail = 6;
+    await m.flush();
+    assert.equal(m.stuck, true, 'packets are waiting because they can\'t be written');
     m.bufferObservation({ time: 3, hash: 'c' });
-    for (let i = 0; i < 5; i++) await m.flush();
-    assert.equal(store.calls.filter(c => c[0] === 'putObs').length, 3, 'three tries, then given up');
+    await tick(120);
+    assert.deepEqual(written, [1, 2, 3], 'all of them, in order, once');
+    assert.equal(m.stuck, false);
+
+    // Only so many wait for a store that never takes them, the newest ones.
+    fail = Infinity;
+    for (let i = 0; i < 200_005; i++) m.bufferObservation({ time: i, hash: 'a' });
+    await m.flush();
+    fail = 0; written.length = 0;
+    await m.flush();
+    assert.deepEqual([written.length, written[0]], [200_000, 5]);
+});
+
+test('the browser closes the database: packets wait until it is open again', async () => {
+    const store = stubStore();
+    const m = new CaptureModel({ store, flushMs: 5 });
+    await m.open('db');
+    store.onLost();
+    assert.deepEqual([m.ready, m.opened, m.dead], [false, true, false]);
+    assert.equal(m.stuck, false, 'nothing to be saved yet');
+    m.bufferObservation({ time: 1, hash: 'a', rawId: '5E' }, { hash: 'a', firstSeen: 1 });
+    m.bufferSent({ time: 2, rawId: '5E' });
+    await tick(30);
+    await m.flush();
+    m.persistNow();
+    assert.deepEqual(store.calls.map(c => c[0]), ['open'], 'nothing is written into the void');
+    assert.equal(m.stuck, true);
+
+    const back = [];
+    m.onBack = deleted => back.push(deleted, m.ready);
+    store.onBack(false);
+    await tick(30);
+    assert.deepEqual(back, [false, true]);
+    assert.equal(m.stuck, false);
+    const wrote = kind => store.calls.filter(c => c[0] === kind).map(c => c[1].map(r => r.time ?? r.hash));
+    assert.deepEqual([wrote('putHashesMerge'), wrote('putObs'), wrote('putSent')], [[['a']], [[1]], [[2]]]);
+
+    // Cleared while it is closed: nothing waits any more, but a new packet does.
+    store.onLost();
+    m.bufferObservation({ time: 5, hash: 'b' });
+    m.clearAll();
+    assert.equal(m.stuck, false);
+    m.bufferObservation({ time: 6, hash: 'c' });
+    assert.equal(m.stuck, true);
+    m.clearAll();
+});
+
+test('the browser has deleted the data: what memory still holds is written again', async () => {
+    const store = stubStore();
+    const m = new CaptureModel({ store, flushMs: 60_000 });
+    await m.open('db');
+    const a1 = { time: 1, hash: 'a', rawId: '5E', rawHex: 'aa', snr: 5, rssi: -80, lat: 50, lon: 14 };
+    const a2 = { time: 2, hash: 'a', rawId: '8A', rawHex: 'ab', snr: null, rssi: null, lat: null, lon: null, remoteSnr: 3 };
+    const b1 = { time: 9, hash: 'b', rawId: '5E', rawHex: 'bb', snr: 1, rssi: -90, lat: null, lon: null };
+    const entry = ({ hash, ...rep }) => rep;
+    m.recentSet('a', { type: 'Advert', meta: { name: 'x' }, firstSeen: 1, repeaters: new Map([['5E', entry(a1)], ['8A', entry(a2)]]) });
+    m.recentSet('b', { firstSeen: 9, repeaters: new Map([['5E', entry(b1)]]) });
+    store.onLost();
+    m.bufferObservation(b1, { hash: 'b', firstSeen: 9, type: null, meta: null });    // …of which this one is waiting anyway
+    m.bufferSent({ time: 7, snr: 1, rawId: '5E' });
+    let saved;
+    m.onBack = deleted => { saved = deleted && m.saveAgain([{ time: 4, snr: 2, rawId: '8A' }, { time: 7, snr: 1, rawId: '5E' }]); m.flush(); };
+    store.onBack(true);
+    await tick(10);
+    assert.equal(saved, 3);
+    const wrote = kind => store.calls.find(c => c[0] === kind)[1];
+    assert.deepEqual(wrote('putObs'), [b1, a1, a2]);
+    assert.deepEqual(wrote('putSent').map(r => r.time), [7, 4]);
+    assert.deepEqual(wrote('putHashesMerge').map(h => [h.hash, h.firstSeen, h.type]), [['b', 9, null], ['a', 1, 'Advert'], ['b', 9, null]]);
 });
 
 test('flush() also persists the totals', async () => {

@@ -351,10 +351,13 @@ async function world(radio, fn, { source = null, nearby = [], android = false } 
             offered: air.offered,
             drop: air.drop,
             screen: air.screen,
-            async open() {
-                await page.goto(base, { waitUntil: 'load' });
+            async open(query = '') {
+                await page.goto(base + query, { waitUntil: 'load' });
                 await w.ready();
             },
+            // The page dies, and the Android app puts a new one in its place
+            // (recreateWebView). `times` = how often that happened of late.
+            dies: (times = 1) => w.open('?recover=' + times),
             async ready() {
                 await page.waitForFunction(() => window.__mcApp?.model?.ready, null, { timeout: 15000 });
                 await page.evaluate(() => {
@@ -703,6 +706,7 @@ const scenarios = {
             await w.packet(); await sleep(400);
             await on(() => {
                 window.__mcApp._autoReconnect = true;
+                window.__mcApp.windows.displayMs = Infinity;   // (a finite one has the tables drawn from time to time anyway)
                 window.__seen = []; window.__frames = [];
                 document.addEventListener('visibilitychange', () => window.__seen.push(document.visibilityState));
             });
@@ -735,17 +739,63 @@ const scenarios = {
             check('…the frames asked for have come, without the canceled ones', await on(() => window.__frames.join() === 'one' && window.__seen.join() === 'hidden,visible'), await on(() => `${window.__frames.join()} | ${window.__seen.join()}`));
             check('…and animations go on', await on(() => getComputedStyle(document.getElementById('__spinner')).animationPlayState === 'running'));
 
-            // A page that starts with the screen off (Android has rebuilt it),
-            // right after a packet.
+            // A page that starts with the screen off, right after a packet: first
+            // instead of one that has died, then by itself.
             await w.disconnect();
             await w.page.addInitScript(() => { window.__onScreen = false; });
-            await w.page.reload({ waitUntil: 'load' }); await w.ready(); await sleep(1500);
+            await w.dies(); await sleep(1500);
             check('a page started with the screen off knows it, too', await on(() => document.hidden) && await rows() === 0, `${await rows()} rows`);
             await w.screen(true); await sleep(600);
-            check('…and shows its data once it is on', await rows() === 5, `${await rows()} rows`);
+            check('…and shows its data once it is on', await rows() === 5 && !w.dialogs.some(d => d), `${await rows()} rows, ${w.dialogs.join(' | ')}`);
+            await w.page.reload({ waitUntil: 'load' }); await sleep(1500);
+            const early = w.dialogs.filter(d => d).length;
+            await w.screen(true); await w.ready(); await sleep(600);
+            check('the question about saved data waits for the screen', !early && w.dialogs.filter(d => d).length === 1 && await rows() === 5, `${early} questions before, ${await rows()} rows`);
             // (an empty message: the browser asks whether to leave the page)
             check('no errors', !w.errors.length && !w.dialogs.some(d => d && !/^Load previously captured data/.test(d)), [...w.errors, ...w.dialogs].join(' | '));
         }, { android: true, source: 'device' });
+    },
+
+    async 'the Android app when its page dies'(check) {
+        await world(new Radio(), async w => {
+            const on = (fn, ...args) => w.page.evaluate(fn, ...args);
+            const total = () => w.page.textContent('#totalRx');
+            const setAuto = v => on(v => { localStorage.setItem('autoReconnect', v); window.__mcApp._autoReconnect = v; }, v);
+            // (the packets are saved after 4 s)
+            const capture = async () => { await w.connect(); await w.settled(); await w.packet(); await sleep(4500); };
+            await setAuto(true); await capture();
+            await w.dies();
+            check('it goes on with the capture: connected again', await w.connected() && await w.contacts(), await w.status());
+            await w.packet(); await sleep(300);
+            check('…the packets from before are there, and new ones are added', await total() === '2' && !w.dialogs.some(d => d), `${await total()} packets, ${w.dialogs.join(' | ')}`);
+            check('…and a reload by the user would be a normal start', await on(() => location.search) === '');
+            const note = await on(() => localStorage.getItem('capture'));
+
+            await w.page.click('#pauseBtn');
+            await w.drop(); await sleep(300);
+            check('Stop, then the link drops: connected again', await w.connected(9000), await w.status());
+            const n = await total(), stopped = async () => { await w.packet(); await sleep(400); return await total() === n && /Resume/.test(await w.page.textContent('#pauseBtn')); };
+            check('…and still stopped', await stopped(), `${n} → ${await total()} packets`);
+            await sleep(4500); await w.dies(); await w.connected();
+            check('…also in a page that replaces a dead one', await stopped(), `${await w.status()}, ${n} → ${await total()} packets`);
+            await w.disconnect(); await w.connect(); await w.contacts();
+            check('…but not after a connection made by hand', !await stopped(), await w.status());
+
+            await w.dies(4); await sleep(1500);
+            check('a page that keeps dying: no further attempt, but an alarm', /^Disconnected/.test(await w.status()) && await w.alarm() && await on(() => window.__capturing === false), await w.status());
+            await w.page.click('#disconnectAlarmClose');
+            await setAuto(false); await w.connect(); await w.settled(); await w.dies(); await sleep(1500);
+            check('without Auto-reconnect: an alarm', /^Disconnected/.test(await w.status()) && await w.alarm() && await on(() => window.__capturing === false), await w.status());
+            await w.page.click('#disconnectAlarmClose');
+            await setAuto(true); await w.dies(); await sleep(1500);
+            const idle = async () => /^Disconnected/.test(await w.status()) && !await w.alarm() && await on(() => window.__capturing === false);
+            check('nothing was connected: no attempt, no alarm', await idle(), await w.status());
+            // The whole app was killed during a capture, and is started again.
+            await on(note => localStorage.setItem('capture', note), note);
+            await w.open(); await w.dies(); await sleep(1500);
+            check('…nor for a capture before the last start', await idle(), await w.status());
+            check('no errors', !w.errors.length && !w.dialogs.some(d => d && !/^Load previously captured data/.test(d)), [...w.errors, ...w.dialogs].join(' | '));
+        }, { android: true });
     },
 
     async 'restarting an nRF52'(check) {

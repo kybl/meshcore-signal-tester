@@ -111,10 +111,3 @@ export function formatWhenMs(timestamp, now = new Date()) {
     const ms = String(d.getMilliseconds()).padStart(3, '0');
     return `${datePrefix(d, now)}${hh}:${mi}:${ss}.${ms}`;
 }
-
-// Time until the next LOCAL midnight (the moment yesterday's rows need their
-// date prefix). Built via the Date constructor's day rollover, so DST shifts
-// land on the real wall-clock midnight.
-export function msUntilNextMidnight(now = new Date()) {
-    return new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1) - now;
-}

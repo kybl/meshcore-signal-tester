@@ -493,6 +493,10 @@
             p._dispatch('disconnect', { target: p });
         };
 
+        window.__mcUsbChanged = function () {
+            window.dispatchEvent(new Event('mc-usb-changed'));
+        };
+
         var serialImpl = {
             requestPort: function (options) {
                 return call(function (id) {
@@ -503,6 +507,11 @@
                 return call(function (id) {
                     window.AndroidSerial.getPorts(id);
                 }).then(function (list) { return (list || []).map(makeSerialPort); });
+            },
+            // Not in Web Serial: ask for the permission to use a device that has
+            // been plugged in again — see askAgain in SerialManager.kt.
+            askAgain: function (vendorId, productId) {
+                return call(function (id) { window.AndroidSerial.askAgain(id, vendorId, productId); });
             },
             addEventListener: function () {},
             removeEventListener: function () {}

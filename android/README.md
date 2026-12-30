@@ -27,6 +27,10 @@ just show the page. Instead:
   declares the `location` + `connectedDevice` service types, so Android keeps
   the process — and therefore the BLE/USB/GPS callbacks — running with the
   screen off.
+- The WebView isn't told that the screen is off while that service runs
+  (`PageFrame.kt`). It would slow down the page's timers and, after a few
+  minutes, stop them together with the database, so nothing could be saved and
+  no lost connection restored. The page itself does learn it, and stops drawing.
 - The web UI runs in a `WebView` (`MainActivity.kt`). `native-bridge.js` (loaded
   by the page) polyfills `navigator.bluetooth`, `navigator.serial`, the WiFi
   TCP link and `navigator.geolocation` onto the native interfaces `AndroidBle` /
@@ -111,7 +115,8 @@ notification confirms the capture service is alive.
 
 Tap **Connect USB** instead of **Connect Bluetooth**. Plug the companion into
 the phone's USB-C port (an OTG adapter may be needed on some phones) and grant
-the "Allow access to the USB device" prompt. Previously authorised devices show
+the "Allow access to the USB device" prompt (Android shows it again each time
+the device has been unplugged). Previously authorised devices show
 up as one-tap reconnect buttons, the same as Bluetooth devices. Background
 capture with the screen off works over USB too — the foreground service's
 `connectedDevice` type keeps the process alive even without Bluetooth.

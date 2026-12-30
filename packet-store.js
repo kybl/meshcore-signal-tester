@@ -22,9 +22,13 @@
 // All methods are async and resolve to plain data; callers must await open()
 // before use. IndexedDB is a hard requirement (available everywhere, private
 // modes included) — a failed open() is surfaced by the host as an error, not
-// silently worked around. The `if (!this.db)` guards in each method are only
-// cheap crash protection for the async-open window and for the rare case of
-// the browser closing the connection mid-session (onclose/onversionchange).
+// silently worked around.
+//
+// The browser may also close the connection in mid-session: after an I/O error
+// (typically a full disk), or because the data was deleted — by the user, or by
+// the browser itself when the device is low on space. onLost says so. Then the
+// store tries to open the database again, and onBack says when that has worked.
+// In between there is no this.db, reads find nothing and writes fail.
 
 const PS_DB_NAME = 'meshcore-capture';
 const PS_DB_VERSION = 3;
@@ -116,12 +120,31 @@ export function ps_bigmin(zcur, zmin, zmax) {
     return bm;
 }
 
+const PS_REOPEN_MS = 1000, PS_REOPEN_MAX_MS = 30000;   // first wait, doubled up to the last
+
 export class PacketStore {
     constructor() {
         this.db = null;
         this._ready = null;
         this.lastError = null;
         this.dbName = PS_DB_NAME;
+        this.onLost = null;     // () — the browser has closed the database
+        this.onBack = null;     // (deleted) — it is open again; deleted = the old data is gone
+    }
+
+    /** How many packets the existing database `dbName` holds; null = can't tell. */
+    static async count(dbName) {
+        const result = req => new Promise((ok, no) => {
+            req.onsuccess = () => ok(req.result);
+            req.onerror = () => no(req.error);
+        });
+        try {
+            const req = indexedDB.open(dbName);
+            req.onupgradeneeded = () => req.transaction.abort();   // doesn't exist after all — don't create it
+            const db = await result(req);
+            try { return await result(db.transaction('hashes').objectStore('hashes').count()); }
+            finally { db.close(); }
+        } catch (_) { return null; }
     }
 
     /** Open (and if needed create) the database. Idempotent. Never rejects —
@@ -131,18 +154,24 @@ export class PacketStore {
     open(dbName = PS_DB_NAME) {
         if (this._ready) return this._ready;
         this.dbName = dbName;
-        this._ready = new Promise((resolve) => {
+        return this._ready = this._connect();
+    }
+
+    _connect() {
+        return new Promise((resolve) => {
             let req;
             try {
                 if (typeof indexedDB === 'undefined') throw new Error('no indexedDB');
-                req = indexedDB.open(dbName, PS_DB_VERSION);
+                req = indexedDB.open(this.dbName, PS_DB_VERSION);
             } catch (e) {
                 this.lastError = e;
                 console.warn('PacketStore: IndexedDB unavailable:', e);
                 resolve(false);
                 return;
             }
+            this._created = false;
             req.onupgradeneeded = (ev) => {
+                this._created = ev.oldVersion === 0;
                 const db = req.result;
                 const tx = req.transaction;            // versionchange transaction
                 // obs: per-observation facts. Indexed by time (range scans),
@@ -187,11 +216,9 @@ export class PacketStore {
                 }
             };
             req.onsuccess = () => {
-                this.db = req.result;
-                // If the connection is later closed/blocked, drop our handle so
-                // the per-method guards no-op instead of throwing.
-                this.db.onclose = () => { this.db = null; };
-                this.db.onversionchange = () => { try { this.db.close(); } catch (_) {} this.db = null; };
+                const db = this.db = req.result;
+                db.onclose = () => { if (this.db === db) this._lost(); };
+                db.onversionchange = () => { db.close(); db.onclose(); };   // another tab wants to delete it
                 resolve(true);
             };
             req.onerror = () => {
@@ -200,7 +227,57 @@ export class PacketStore {
                 resolve(false);
             };
         });
-        return this._ready;
+    }
+
+    async _lost() {
+        this.db = null;
+        if (this._reopening) return;      // lost once more during the attempts below
+        this._reopening = true;
+        console.warn('PacketStore: the browser has closed the database.');
+        this.onLost?.();
+        let deleted = false;
+        for (let wait = PS_REOPEN_MS; ; wait = Math.min(2 * wait, PS_REOPEN_MAX_MS)) {
+            await new Promise(r => setTimeout(r, wait));
+            if (this.db) break;           // no new log, but the connection has survived that (quota?)
+            if (!await this._connect()) continue;
+            deleted ||= this._created;
+            if (await this.startNewLog() && this.db) break;
+        }
+        this._reopening = false;
+        if (this._clearDue) { deleted = false; await this.clearAll(); }
+        this.onBack?.(deleted);
+    }
+
+    /** To be called after a write may have been cut short (full disk, power
+     *  loss), once there is space again. LevelDB, on which Chromium's IndexedDB
+     *  is built, then has half a record at the end of its log file. The next
+     *  start reads up to there and goes on writing behind it; the start after
+     *  that stumbles over the half record, and Chromium deletes all databases of
+     *  the site. So make LevelDB begin a new log in between. It does so after
+     *  4 MB, and the next 4 MB make it wait until the old log is done with.
+     *  True if that has worked. */
+    async startNewLog() {
+        const name = 'meshcore-scratch';
+        try {
+            const req = indexedDB.open(name, 1);
+            req.onupgradeneeded = () => req.result.createObjectStore('x');
+            const db = await this._req(req);
+            try {
+                for (let i = 0; i < 140; i++) {
+                    const tx = db.transaction('x', 'readwrite');
+                    // (random = can't be compressed; over 64 kB it would go past the log)
+                    tx.objectStore('x').put(crypto.getRandomValues(new Uint8Array(60000)), i);
+                    await this._txComplete(tx);
+                }
+            } finally {
+                db.close();
+                await this._req(indexedDB.deleteDatabase(name));
+            }
+            return true;
+        } catch (e) {
+            console.warn('PacketStore: no space for a new log:', e);
+            return false;
+        }
     }
 
     _txComplete(tx) {
@@ -814,6 +891,7 @@ export class PacketStore {
     }
 
     async clearAll() {
+        this._clearDue = this._reopening;   // (again) once that has worked
         if (!this.db) return;
         try {
             const tx = this.db.transaction(['obs', 'hashes', 'sent', 'kv'], 'readwrite');

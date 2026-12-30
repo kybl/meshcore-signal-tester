@@ -307,6 +307,21 @@ console.log('\nMeshCore Signal Tester — 1.3.2 fix checks\n');
     await page.waitForTimeout(5200);
     const rr = await page.evaluate(() => ({ ...window.__rr, sent: window.__sent.join('|') }));
     check('#20 "reboot" in the repeater console restarts and reconnects', rr.sent.includes('reboot\r\n') && rr.disc === 1 && rr.rc === 1, JSON.stringify(rr));
+    // Its neighbor table after a reconnect: by itself, and by the user.
+    const seen = await page.evaluate(async () => {
+        const a = window.__mcApp, port = { writable: { getWriter: () => ({ write: async () => {}, releaseLock() {} }) } }, out = [];
+        const was = a._ingestPacket; let n = 0; a._ingestPacket = function (...x) { n++; return was.apply(this, x); };
+        for (const auto of [false, true, false]) {
+            Object.defineProperty(a.reconnect, 'active', { configurable: true, value: auto });
+            a.serialPort = port; a.device = { kind: 'serial' }; a.conn.beginAttempt('serial');
+            await a._finishRepeaterConnect(port); a._stopRepeaterPolling();
+            n = 0; a._onSerialBytes(new TextEncoder().encode('  -> 5E9F1234:12:40\r\n1A2B3C4D:300:-12\r\n')); out.push(n);
+            a.serialPort = null; a.device = null; a.conn.intendDisconnect(); a.conn.drop();
+        }
+        delete a.reconnect.active; a._ingestPacket = was;
+        return out.join();
+    });
+    check('after an automatic reconnect, a repeater\'s known neighbors don\'t count again', seen === '2,0,2', seen);
     await page.evaluate(() => { const a = window.__mcApp; a._stopRepeaterPolling(); a._showRepeaterConsole(false); });
     check('#20 console hides when the repeater disconnects', await page.$eval('#cliWrap', e => e.classList.contains('hidden')));
     check('no page errors (#20)', errors.length === 0, errors.join(' | '));
@@ -596,6 +611,141 @@ console.log('\nMeshCore Signal Tester — 1.3.2 fix checks\n');
     await ctx.close();
 }
 
+// ---- Saved captures: the question at the start, and a database that goes away ---
+{
+    const ctx = await browser.newContext();
+    // Opens the app and answers its questions; leaves it right after run().
+    const start = async (answers = [], run = () => {}) => {
+        const page = await ctx.newPage(), asked = [];
+        page.on('dialog', d => {
+            if (d.type() === 'beforeunload') return d.accept();
+            asked.push(d.message());
+            return answers.shift() ? d.accept() : d.dismiss();
+        });
+        await page.goto(base, { waitUntil: 'load' });
+        await page.waitForFunction(() => window.__mcApp?._startupDone, null, { timeout: 15000 });
+        await page.waitForTimeout(300);
+        const found = await page.evaluate(async () => ({ id: window.__mcApp._tabId, rx: window.__mcApp.totalRxCount,
+            saved: await window.__mcApp.model.countHashes(), dbs: (await indexedDB.databases()).map(d => d.name).join() }));
+        const result = { asked, ...found, ...await run(page) };
+        await page.goto('about:blank'); await page.close();
+        return result;
+    };
+    const live = n => { for (let i = 0; i < n; i++) window.__mcApp._ingestPacket('h' + performance.now() + i, '5E', 'Flood Advert', '00', 5, -90, {}, null, { source: 'debug' }); };
+    const first = await start([], page => page.evaluate(live, 3));
+    let r = await start([true]);
+    check('packets that came in right before the page was left are saved', r.asked.length === 1 && r.rx === 3 && r.saved === 3, JSON.stringify(r));
+    r = await start([false, false]);
+    check('saved data declined, but not to be deleted: a second question, and it stays', r.asked.length === 2 && /for good/.test(r.asked[1]) && r.dbs.includes(first.id) && r.rx === 0, JSON.stringify(r));
+    r = await start([false, true]);
+    check('…offered again; deleted once that is confirmed', r.asked.length === 2 && /^Load previously captured data/.test(r.asked[0]) && !r.dbs.includes(first.id), JSON.stringify(r));
+    r = await start();
+    check('…and then no more questions', r.asked.length === 0, JSON.stringify(r));
+
+    // The browser deletes the database during a capture (as when it needs the space).
+    r = await start([], async page => {
+        await page.evaluate(live, 4); await page.waitForTimeout(4600);
+        await (await ctx.newCDPSession(page)).send('Storage.clearDataForOrigin', { origin: new URL(base).origin, storageTypes: 'indexeddb' });
+        await page.evaluate(live, 2);
+        const alarm = await page.waitForSelector('#saveAlarm:not(.hidden)', { timeout: 10000 }).then(e => e.innerText(), () => '');
+        await page.click('#saveAlarmClose'); await page.evaluate(live, 1); await page.waitForTimeout(4600);
+        return { alarm: alarm.replace(/\s+/g, ' '), saved: await page.evaluate(() => window.__mcApp.model.countHashes()) };
+    });
+    check('database deleted during a capture: an alarm, and what is in memory is saved again', /deleted/.test(r.alarm) && r.saved === 7, JSON.stringify(r));
+    r = await start([true]);
+    check('…and is offered at the next start', r.asked.length === 1 && r.rx === 7, JSON.stringify(r));
+
+    // The disk is full (for half a minute, then not any more).
+    r = await start([true], page => page.evaluate(async live => {
+        const a = window.__mcApp, { PacketStore } = await import(performance.getEntriesByType('resource').find(e => /packet-store\.js/.test(e.name)).name);
+        const shown = id => !document.getElementById(id).classList.contains('hidden');
+        const saved = a.model.countHashes.bind(a.model), was = PacketStore.prototype._write;
+        PacketStore.prototype._write = async () => false;
+        eval(`(${live})`)(2);
+        const out = [];
+        for (let i = 0; i < 4; i++) { await a.model.flush(); a._checkSaving(); out.push(+shown('saveAlarm')); }
+        out.push(+shown('saveWarn'), await saved());
+        PacketStore.prototype._write = was;
+        await a.model.flush(); a._checkSaving();
+        return { full: [...out, +shown('saveAlarm'), +shown('saveWarn'), await saved()].join() };
+    }, live.toString()));
+    check('disk full: an alarm after half a minute, and all is saved later', r.full === '0,0,1,1,1,7,0,0,9', JSON.stringify(r));
+    await ctx.close();
+}
+
+// ---- The position of the phone / computer: outdated, too rough, back again -----
+{
+    const M = 1 / 111320;   // a meter in degrees of latitude
+    // What a packet would get now, and what the note next to the setting says.
+    const now = page => page.evaluate(() => {
+        const a = window.__mcApp, warn = document.getElementById('locSourceWarn');
+        a._collecting = true; a._updateLocSourceWarning();
+        const { lat } = a._myLocation();
+        return `${lat?.toFixed(4) ?? 'none'} ${warn.classList.contains('hidden') ? '' : warn.querySelector('.loc-source-text').textContent}`.trim();
+    });
+    const hide = (page, on) => page.evaluate(on => {
+        Object.defineProperty(document, 'hidden', { configurable: true, get: () => on });
+        document.dispatchEvent(new Event('visibilitychange'));
+    }, on);
+    const open = async (opts, init) => {
+        const ctx = await browser.newContext(opts);
+        await ctx.clock.install();
+        if (init) await ctx.addInitScript(init);
+        return { ctx, ...await openPage(ctx, base) };
+    };
+
+    // The Android app, with a stand-in for the native code behind its page
+    let { ctx, page, errors } = await open({}, () => {
+        window.AndroidBle = {};
+        window.__calls = [];
+        window.AndroidGeo = { hasPermission: () => true, isResting: () => window.__resting };
+        for (const f of ['startUpdates', 'stopUpdates', 'askPrecise']) window.AndroidGeo[f] = () => window.__calls.push(f);
+    });
+    const fix = (lat, accuracy = 6, ageS = 0) => page.evaluate(a => window.__mcGeoUpdate(a[0], 14.4, a[1], Date.now() - a[2] * 1000), [lat, accuracy, ageS]);
+    const calls = () => page.evaluate(() => window.__calls.splice(0).join());
+    await page.waitForFunction(() => window.__calls.includes('startUpdates'));                // it is allowed, so the app begins by itself
+    await fix(50.1, 6, 3600);
+    const got = [await now(page)];                                                            // the last known one
+    for (let i = 40; i >= 0; i--) await fix(50.1 + (40 - i) * 1.5 * M, 6, i);                 // a walk
+    got.push(await now(page)); await ctx.clock.fastForward(28000); got.push(await now(page));
+    await ctx.clock.fastForward(5000); got.push(await now(page));
+    check('app: a walker\'s position counts for 30 s after the last one', got.join(' | ') === 'none ⚠ position 1 h old | 50.1005 | 50.1005 | none ⚠ position 33 s old', got.join(' | '));
+    got.length = 0;
+    for (let i = 150; i >= 0; i--) await fix(50.1 + i % 3 * 3 * M, 12, i);                    // standing around
+    for (const s of [115, 10]) { await ctx.clock.fastForward(s * 1000); got.push(await now(page)); }
+    await page.evaluate(() => { window.__resting = true; }); got.push(await now(page));
+    check('…for 2 minutes if they were standing, and as long as the phone lies still', got.join(' | ') === '50.1000 | none ⚠ position 2 min old | 50.1000', got.join(' | '));
+    await page.evaluate(() => { window.__resting = false; });
+    await fix(50.2, 2000); got.splice(0, 9, await now(page)); await calls();
+    await page.click('#enableLocationBtn'); got.push(await calls());
+    check('…an approximate one doesn\'t, and a button asks for the precise one', got.join(' | ') === 'none ⚠ position ±2 km | askPrecise', got.join(' | '));
+    await page.evaluate(() => window.__mcGeoError(2, 'Location is turned off on this phone')); await calls();
+    await ctx.clock.fastForward(31000);
+    check('…and after an error the app asks for the position again by itself', await calls() === 'startUpdates');
+    await fix(50.3); await page.selectOption('#locSourceSelect', 'device'); await calls();
+    await hide(page, true); got.splice(0, 9, await calls()); await hide(page, false); got.push(await calls());
+    check('…the GPS rests while nobody needs it', got.join(' | ') === 'stopUpdates | startUpdates', got.join(' | '));
+    check('no page errors (position, app)', errors.length === 0, errors.join(' | '));
+    await ctx.close();
+
+    // A browser reports a position only when it changes, and none to a hidden page
+    // (a stand-in, because the real one stamps its positions with the real time).
+    ({ ctx, page, errors } = await open({ permissions: ['geolocation'] }, () => {
+        navigator.geolocation.watchPosition = report => { window.__report = report; return 1; };
+    }));
+    const move = latitude => page.evaluate(latitude => window.__report({ coords: { latitude, longitude: 14.4, accuracy: 20 }, timestamp: Date.now() }), latitude);
+    await page.waitForFunction(() => window.__report);
+    await move(50.1); await ctx.clock.fastForward(600000); got.splice(0, 9, await now(page));
+    await hide(page, true); await ctx.clock.fastForward(600000); got.push(await now(page));
+    check('browser: the position of a computer that isn\'t moved stays valid, also hidden', got.join(' | ') === '50.1000 | 50.1000', got.join(' | '));
+    await hide(page, false); got.length = 0;
+    for (let i = 1; i <= 6; i++) { await ctx.clock.fastForward(5000); await move(50.1 + i * 60 * M); }
+    got.push(await now(page)); await hide(page, true); await ctx.clock.fastForward(40000); got.push(await now(page));
+    check('…on the move, it doesn\'t once the page is hidden', /^50\.1032 \| none ⚠ position 4\d s old$/.test(got.join(' | ')), got.join(' | '));
+    check('no page errors (position, browser)', errors.length === 0, errors.join(' | '));
+    await ctx.close();
+}
+
 // ---- UI fixes from the second review round ------------------------------------
 {
     const now = Date.now();
@@ -620,6 +770,15 @@ console.log('\nMeshCore Signal Tester — 1.3.2 fix checks\n');
         await page.evaluate(() => { const a = window.__mcApp; const f = a._chartFullWindow; if (f) a._setChartZoom(f.tMin, f.tMin + (f.tMax - f.tMin) / 3); });
         await page.evaluate(() => window.__mcApp._clearAllData()); await page.waitForTimeout(300);
         check('Clear data resets the chart zoom', await page.evaluate(() => window.__mcApp._chartZoom === null && document.querySelector('.chart-zoom-reset').classList.contains('hidden')));
+        // A new day: the times shown get their date
+        const drawn = await page.evaluate(() => {
+            const a = window.__mcApp, out = []; let n = 0;
+            a._renderMsgTable = () => { n++; };
+            a.windows.displayMs = Infinity;                          // (a finite window draws the table anyway)
+            for (const day of [a._shownDay, 'yesterday', null]) { if (day) a._shownDay = day; n = 0; a._tick(); out.push(n); }
+            return out.join();
+        });
+        check('the table is drawn again when the date changes, once', drawn === '0,1,0', drawn);
         check('no page errors (UI round 2)', errors.length === 0, errors.join(' | '));
         await ctx.close();
     }
@@ -689,12 +848,32 @@ console.log('\nMeshCore Signal Tester — 1.3.2 fix checks\n');
         await app._finishCompanionConnect(u);
         out.usbOrder = order.join(); out.usbCollecting = app._collecting; out.usbLat = app._myLocation().lat;
         app.onDisconnected(); app._sendFrame = send; app._locSource = 'phone';
+        // 5) Android: a USB radio that was unplugged and is back waits for the user's permission
+        const alarms = [], state = () => document.getElementById('statusText').textContent;
+        app._playDisconnectAlarm = () => { alarms.push('sound'); }; app._showDisconnectAlarm = () => { alarms.push('disconnected'); };
+        app.quickConnect = () => app.quickConnectSerial({ id: 'serial:239A:8029', usbVendorId: 0x239a, usbProductId: 0x8029 }, { auto: true });
+        const reconnect = async answers => {
+            Object.defineProperty(navigator, 'serial', { configurable: true, value: { getPorts: async () => [], askAgain: async () => answers.shift() } });
+            app.conn.finalise(); app.conn.drop(); app.reconnect.start();
+            await new Promise(r => setTimeout(r, 700));
+        };
+        await reconnect(['asked', 'denied']);
+        out.usbAsked = [state(), document.querySelector('#disconnectAlarm:not(.hidden) .disconnect-alarm-title')?.textContent, alarms.join()].join(' | ');
+        app.reconnect.kick(); await new Promise(r => setTimeout(r, 100));
+        out.usbDenied = [state(), app.reconnect.active, alarms.join()].join(' | ');
+        app._hideDisconnectAlarm(); alarms.length = 0;
+        await reconnect(['absent']);
+        out.usbAbsent = [state(), app.reconnect.active, alarms.join()].join(' | ');
+        await app.disconnect();
         return out;
     });
     check('auto-reconnect to a device that does not answer shows no dialog', dialogs.length === 0, JSON.stringify({ r, dialogs }));
     check('Cancel while a port is opening: status Disconnected, port closed once open', /Disconnected/.test(r.afterCancel) && r.slowClosed === 1 && !r.serialAfter, JSON.stringify(r));
     check('a WiFi companion silent for 90 s is treated as dropped', r.wifiDropped === 1 && r.wifiClosed >= 1, JSON.stringify(r));
     check('USB/WiFi, position from the radio: its GPS is checked before the contact list', r.usbOrder === '20,22,66,4' && r.usbCollecting && r.usbLat === null, JSON.stringify(r));
+    check('a USB radio plugged in again: the reconnect waits for the permission, with an alarm', r.usbAsked === 'Waiting for USB access… | USB access needed | sound', r.usbAsked);
+    check('…and ends if it is refused', r.usbDenied === 'Disconnected | false | sound,disconnected', r.usbDenied);
+    check('…but goes on quietly while the radio is unplugged', r.usbAbsent === 'Reconnecting… | true | ', r.usbAbsent);
     check('no page errors (connection fixes)', errors.length === 0, errors.join(' | '));
     await ctx.close();
 }

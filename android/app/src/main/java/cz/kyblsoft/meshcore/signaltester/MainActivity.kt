@@ -17,6 +17,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.provider.Settings
 import android.view.View
@@ -658,10 +659,16 @@ class MainActivity : AppCompatActivity() {
         )
         jsApi.rebind(webView)
         configureWebView()
-        // ?recover=1 tells the page this is a crash rebuild (not a fresh launch),
-        // so it resumes the just-crashed session instead of starting clean.
-        webView.loadUrl("$appUrl?recover=1")
+        // ?recover tells the page this is a crash rebuild (not a fresh launch),
+        // so it goes on with the just-crashed session instead of starting clean —
+        // unless that keeps happening: it gets the number in the last 10 minutes.
+        val now = SystemClock.elapsedRealtime()
+        pageDeaths.removeAll { now - it > 10 * 60_000L }
+        pageDeaths.add(now)
+        webView.loadUrl("$appUrl?recover=${pageDeaths.size}")
     }
+
+    private val pageDeaths = mutableListOf<Long>()
 
     override fun onDestroy() {
         stopScan()

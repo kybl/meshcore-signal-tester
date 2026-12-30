@@ -8,7 +8,7 @@
 import * as THREE from 'three';
 import { MapControls } from './vendor/controls/MapControls.js?v=1';
 import { colsOverlap } from './column-key.js?v=2';
-import { formatWhen } from './time-windows.js?v=3';
+import { formatWhen } from './time-windows.js?v=4';
 import { lonLatToTile, tileToLatLon } from './geo.js?v=1';
 import { PhonePosition } from './phone-position.js?v=1';
 

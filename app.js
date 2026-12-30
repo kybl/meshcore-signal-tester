@@ -1,11 +1,12 @@
 // MeshCore Signal Tester Application
 import { MeshCoreDecoder, Utils } from './vendor/meshcore-decoder.js?v=6';
-import { Signal3DMap } from './signal3d.js?v=167';
-import { CaptureModel } from './capture-model.js?v=8';
-import { TableCache } from './table-cache.js?v=4';
+import { Signal3DMap } from './signal3d.js?v=168';
+import { CaptureModel } from './capture-model.js?v=9';
+import { PacketStore } from './packet-store.js?v=27';
+import { TableCache } from './table-cache.js?v=5';
 import { ChartCache } from './chart-cache.js?v=2';
 import { MapCache } from './map-cache.js?v=4';
-import { TimeWindows, formatWhen, formatWhenMs, msUntilNextMidnight } from './time-windows.js?v=3';
+import { TimeWindows, formatWhen, formatWhenMs } from './time-windows.js?v=4';
 import { ContactsDirectory } from './contacts-directory.js?v=2';
 import { SelectionModel } from './selection-model.js?v=1';
 import { ColumnModel } from './column-model.js?v=3';
@@ -36,6 +37,15 @@ MeshCoreDecoder.addChannelKey(MeshCoreDecoder.PUBLIC_CHANNEL_KEY);
 // towards), shown highlighted in the header so a test build is never mistaken
 // for a release; the release commit drops the suffix.
 const APP_VERSION = '1.3.5-dev';
+
+// A page that has died in the Android app is replaced and goes on by itself, but
+// not if that happens more often than this within ten minutes.
+const MAX_PAGE_DEATHS = 3;
+
+// Every session (tab) has its own database, named by this and the session's id.
+const DB_PREFIX = 'meshcore-capture-';
+
+const packets = n => `${n} packet${n === 1 ? '' : 's'}`;
 
 // Contact-sync resilience. The companion streams its whole contact list as a
 // burst of frames after one CMD_GET_CONTACTS; over BLE that burst can overflow
@@ -106,20 +116,14 @@ class MeshCoreApp {
             isBack:         () => this.conn.established,
             onAttemptTimeout: () => this._abortHungAttempt(),
             attemptProgressing: () => this._attemptProgressing(),
-            onAttemptStart: () => this.updateStatus('Reconnecting…', 'connecting'),
+            onAttemptStart: () => this.updateStatus(this._usbAccessNeeded ? 'Waiting for USB access…' : 'Reconnecting…', 'connecting'),
             // Native Android app only: a foreground service keeps the process
             // alive, so a long background BT throttle (Honor/iAware, Doze) can
             // recover on its own — keep retrying instead of giving up. (A total
             // process kill still stops everything; that's a phone-settings
             // fight, not something reconnect logic can win.)
             keepGoing:      () => !!window.__MESHCORE_NATIVE__,
-            onGiveUp:       () => {
-                this.updateStatus('Disconnected', 'disconnected');
-                this._playDisconnectAlarm();    // gave up — sound + visual alert
-                this._showDisconnectAlarm();
-                this._stopPairingWatch();
-                this._stopCaptureServiceIfIdle();   // retries exhausted — release the service
-            },
+            onGiveUp:       () => this._giveUpReconnect(),
         });
         this._serialBtnKind = 'serial';    // which connect button acts as Cancel/Disconnect: 'serial' (USB) or 'wifi'
         this.serialPort = null;
@@ -294,7 +298,15 @@ class MeshCoreApp {
 
         this.initUI();
         this.startCleanupTimer();
-        this._initStore();
+        // In the Android app: how often the page has died of late (this one is
+        // the replacement), 0 at a normal start. Strip it from the URL, so that
+        // a later *manual* reload is a normal start, too.
+        const deaths = Number(new URLSearchParams(location.search).get('recover'));
+        if (deaths) try { history.replaceState(null, '', location.pathname + location.hash); } catch (_) {}
+        else this._forgetCapture();
+        this._recovering = deaths > 0 && deaths <= MAX_PAGE_DEATHS;
+        if (deaths > MAX_PAGE_DEATHS) this._resumeCapture(true);
+        this._initStore().finally(() => { if (this._recovering) this._resumeCapture(); });
         this._renderSavedDevices();
         this._renderRepTable();
         this._renderMsgTable();
@@ -383,13 +395,18 @@ class MeshCoreApp {
                 ? wrap.nextElementSibling : null;
             this._attachResizeHandle(wrap, 'chart-resize-handle', 80, footer);
         });
+        this._shownDay = new Date().toDateString();
         setInterval(() => { if (!document.hidden) this._tick(); }, 2000);
-        this._scheduleMidnightRerender();
     }
 
     // Move everything that depends on the current time, every 2 s.
     _tick() {
         if (!this.windows.frozenAt) { this._advanceLiveZoom(); this._scheduleChartRender(); }
+        // The first tick of a new day: the times shown so far are yesterday's
+        // now and need their date (see formatWhen).
+        const today = new Date().toDateString();
+        let changed = today !== this._shownDay;
+        this._shownDay = today;
         if (isFinite(this.windows.displayMs)) {
             const cutoff = this.windows.displayCutoff();
             this.signalMap?.setDisplayCutoff?.(cutoff);
@@ -406,9 +423,12 @@ class MeshCoreApp {
             const sig = rows + '|' + reps + '|' + oldest + '|' + (cutoff > oldest ? 1 : 0);
             if (sig !== this._displayTickSig) {
                 this._displayTickSig = sig;
-                this._renderRepTable();
-                this._renderMsgTable();
+                changed = true;
             }
+        }
+        if (changed) {
+            this._renderRepTable();
+            this._renderMsgTable();
         }
         this._updateStats();
         this._updateLocSourceWarning();
@@ -428,19 +448,6 @@ class MeshCoreApp {
         if (this._drawingDue) this._scheduleLiveRender(this._isAtPageBottom());
         this._drawingDue = false;
         this._tick();
-    }
-
-    // At local midnight, every time rendered before the boundary is suddenly
-    // yesterday's and needs its date prefix (see formatWhen). The 2 s tick
-    // above repaints the tables only while the Display window is finite, so
-    // with Display = "All" in a quiet net the date-less times would sit stale
-    // until the next packet — repaint both tables once at each midnight.
-    _scheduleMidnightRerender() {
-        setTimeout(() => {
-            this._renderRepTable();
-            this._renderMsgTable();
-            this._scheduleMidnightRerender();
-        }, msUntilNextMidnight() + 1000);   // +1 s: land safely past the boundary
     }
 
     _setupCollapsibleSections() {
@@ -484,6 +491,7 @@ class MeshCoreApp {
             if (!this.device) return;
             this.devicePos.release();   // packets from before the click
             this._collecting = !this._collecting;
+            this._rememberCapture();
             this._updatePauseBtn();
         });
 
@@ -504,6 +512,7 @@ class MeshCoreApp {
         document.getElementById('disconnectBtn')?.addEventListener('click', () => this.disconnect());
 
         document.getElementById('disconnectAlarmClose')?.addEventListener('click', () => this._hideDisconnectAlarm());
+        document.getElementById('saveAlarmClose')?.addEventListener('click', () => document.getElementById('saveAlarm').classList.add('hidden'));
     }
 
     _setupTableInteractions() {
@@ -533,7 +542,8 @@ class MeshCoreApp {
 
         // Native host fires this when the Bluetooth adapter is turned back on
         // (e.g. airplane mode off). See native-bridge.js / BleManager.
-        window.addEventListener('mc-ble-adapter-on', () => this._onBleAdapterOn());
+        window.addEventListener('mc-ble-adapter-on', () => this._maybeReconnect());
+        window.addEventListener('mc-usb-changed', () => this._maybeReconnect());
 
         const bindChartTooltip = (svg, type) => {
             if (!svg) return;
@@ -931,8 +941,8 @@ class MeshCoreApp {
         // document instead of the viewport (rendering off-screen, and sizing
         // their 100vh at the scale factor). Re-parent them to <html> (never
         // transformed) so they stay truly viewport-fixed. The modal overlays
-        // (help / WiFi / disconnect alarm) hit the same trap, so include them.
-        for (const id of ['filterNotice', 'selNotice', 'helpModal', 'wifiModal', 'disconnectAlarm']) {
+        // (help / WiFi / alarms) hit the same trap, so include them.
+        for (const id of ['filterNotice', 'selNotice', 'helpModal', 'wifiModal', 'disconnectAlarm', 'saveAlarm']) {
             const el = document.getElementById(id);
             if (el) document.documentElement.appendChild(el);
         }
@@ -1260,6 +1270,8 @@ class MeshCoreApp {
                 'Unique packets in the current display window. Data outside the window is still stored (see Auto-remove) but not shown (see Display).',
             'totalrx':
                 'All packet arrivals this session. The same packet heard via two different repeaters counts as two.',
+            'save-warn':
+                'The app can\'t write the packets to disk, most likely because the storage of this device is full. They are kept in memory and will be saved as soon as there is space again. If the app is closed before that, they are lost.',
             'repeaters-count':
                 'Distinct repeaters visible in the current display window. More may be stored but hidden.',
             'contacts':
@@ -1323,7 +1335,7 @@ class MeshCoreApp {
             'discover':
                 'Sends an active DISCOVER_REQ broadcast — this is not passive listening, it injects traffic into the mesh. Nearby nodes with firmware ≥ v1.10 reply with their public key, name, GPS position, and the SNR they measured for your signal (uplink). Nodes don\'t answer when their owner has hidden them (adverts turned off, firmware v1.18.0+) or, on older firmware, when a repeater has "repeat off" — so a missing reply doesn\'t always mean the node is out of range. With a repeater connected over USB, the button instead asks the repeater to discover its own neighbours ("discover.neighbors") and then reads its neighbour table. Please don\'t press it more than once a minute.',
             'auto-reconnect':
-                'When the connection to the device drops unexpectedly (out of range, device reset, cable unplugged), automatically retry the last device. In the Android app it keeps retrying (a fast burst, then once a minute) for as long as the background service is alive, and also retries the moment you switch Bluetooth back on or return to the app — so a link the phone dropped while backgrounded recovers on its own. In desktop Chrome/Edge it tries a few times, then raises the disconnect alarm. There it works for USB. For Bluetooth the browser wants you to pick the device each time, so the alarm comes right away, unless the experimental setting chrome://flags/#enable-web-bluetooth-new-permissions-backend is turned on. This option is hidden in a mobile browser, which never lets a page reconnect on its own.',
+                'When the connection to the device drops unexpectedly (out of range, device reset, cable unplugged), automatically retry the last device. In the Android app it keeps retrying (a fast burst, then once a minute) for as long as the background service is alive, and also retries the moment you switch Bluetooth back on or return to the app — so a link the phone dropped while backgrounded recovers on its own. Only a USB device that was unplugged needs you: Android asks each time whether the app may use it. In desktop Chrome/Edge it tries a few times, then raises the disconnect alarm. There it works for USB. For Bluetooth the browser wants you to pick the device each time, so the alarm comes right away, unless the experimental setting chrome://flags/#enable-web-bluetooth-new-permissions-backend is turned on. This option is hidden in a mobile browser, which never lets a page reconnect on its own.',
         };
 
         const tipEl = document.getElementById('helpTip');
@@ -1580,14 +1592,34 @@ class MeshCoreApp {
             // etc.) — fall back to the picker, exactly like the BLE path does.
             // The picker needs a user gesture, so skip it in auto-reconnect.
             if (!port) {
-                if (opts.auto) { this._resetConnectBtn(); return; }
+                if (opts.auto) { this._resetConnectBtn(); return this._askUsbAccess(saved); }
                 port = await navigator.serial.requestPort({ filters: [] });
             }
+            this._setUsbAccessNeeded(false);
 
             await this.connectToSerialPort(port, opts);
         } catch (error) {
             this._handleConnectError(error, !!(this.serialPort || this.device), opts.auto);
         }
+    }
+
+    // Android allows an app to use a USB device only until it is unplugged. So
+    // when the radio is plugged in again, the reconnect depends on the user:
+    // have the system ask them, and call them if they aren't looking.
+    async _askUsbAccess(saved) {
+        const state = await navigator.serial.askAgain?.(saved.usbVendorId, saved.usbProductId);
+        if (!this.reconnect.active) return;   // canceled meanwhile
+        this._setUsbAccessNeeded(state === 'asked' || state === 'waiting');
+        if (state === 'denied') { this._showDisconnectAlarm(); this.disconnect(); }
+        if (state !== 'asked') return;
+        this._setAlarmText('USB access needed', 'Your MeshCore device has been plugged in again. Unlock the screen and allow the app to use it, so that it can reconnect.');
+        document.getElementById('disconnectAlarm')?.classList.remove('hidden');
+        if (this.conn.lastDropWasSurprise) this._playDisconnectAlarm();   // (not after a restart by the user)
+    }
+
+    _setUsbAccessNeeded(needed) {
+        if (this._usbAccessNeeded && !needed) this._hideDisconnectAlarm();
+        this._usbAccessNeeded = needed;
     }
 
     // Shared handler for a failed connect attempt. `hasConnection` says whether a
@@ -1786,7 +1818,6 @@ class MeshCoreApp {
         if (gone()) return;
 
         this._startBatteryPoll();
-        this._stopPairingWatch(); this._hideDisconnectAlarm();
         this._setConnectedDeviceName(this.saveDevice(device));
         // Upgrade the (possibly stale) cached name to the live GAP name if the
         // device was renamed since it was saved — fire-and-forget.
@@ -1794,14 +1825,54 @@ class MeshCoreApp {
 
         this.updateStatus('Connected (companion)', 'connected');
         this._setActiveTransportBtn('ble', 'Disconnect', () => this.disconnect());
-        this._updateSoundHighlight();
-        this._collecting = true;
-        // A fully-established connection: from here a drop we didn't initiate is
-        // a surprise disconnect and should raise the alarm.
-        this.conn.finalise();
-        this._updatePauseBtn();
+        this._finaliseConnection();
         say('Connected. Waiting for first RX log…');
         this._startConnectionMonitor();
+    }
+
+    // The last step of connecting, whatever the transport. From here on packets
+    // are collected, and a drop we didn't initiate is a surprise disconnect that
+    // raises the alarm.
+    _finaliseConnection() {
+        // (an automatic reconnect doesn't undo the user's Stop)
+        this._collecting = !(this.reconnect.active && this._stoppedByUser);
+        this.conn.finalise();
+        this._usbAccessNeeded = false;
+        this._stopPairingWatch(); this._hideDisconnectAlarm();
+        this._updateSoundHighlight();
+        this._updatePauseBtn();
+        this._rememberCapture();
+        this._dbHeartbeat();
+        // Ask the browser not to delete the captures when space gets short.
+        // Chrome decides by itself, others may ask the user; a WebView refuses.
+        if (!window.__MESHCORE_NATIVE__) navigator.storage?.persist?.().catch(() => {});
+    }
+
+    // Note down what is being captured, for a page that takes over from this one
+    // (see _resumeCapture).
+    _rememberCapture() {
+        this._stoppedByUser = !this._collecting;
+        if (window.__MESHCORE_NATIVE__) Store.set('capture', JSON.stringify({ device: this._lastConnectedId, stopped: this._stoppedByUser }));
+    }
+
+    _forgetCapture() { if (window.__MESHCORE_NATIVE__) Store.set('capture', 'null'); }
+
+    // The page has died, for lack of memory perhaps, and the Android app has put
+    // this one in its place (see recreateWebView in MainActivity.kt). A radio
+    // was disconnected thereby, but the service that keeps the app running for a
+    // capture goes on. So behave as if the connection had been lost just now:
+    // get it back, or raise the alarm. If the page keeps dying, only the latter.
+    _resumeCapture(keepsDying) {
+        const was = Store.json('capture', null);
+        if (was?.device && !keepsDying) {
+            this._lastConnectedId = was.device;
+            this._stoppedByUser = was.stopped;
+            this.conn.finalise();
+            this.onDisconnected();
+            return;
+        }
+        if (was?.device) this._giveUpReconnect();
+        else this._stopCaptureServiceIfIdle();
     }
 
     // Receive the radio's frames, until _bleUnlisten() is called. Returns a
@@ -2135,18 +2206,12 @@ class MeshCoreApp {
         // don't finalise a "Connected" state the live port no longer backs.
         if (this.serialPort !== port) return;
         this._startBatteryPoll();
-        this._stopPairingWatch(); this._hideDisconnectAlarm();
         this._setConnectedDeviceName(this.saveSerialPort(port));
         this.updateStatus('Connected (companion)', 'connected');
         if (this._serialBtnKind === 'wifi') this._startWifiWatchdog(port);
         this._onCompanionReady();
         this._setActiveTransportBtn(this._serialBtnKind || 'serial', 'Disconnect', () => this.disconnect());
-        this._updateSoundHighlight();
-        this._collecting = true;
-        // A fully-established connection: from here a drop we didn't initiate is
-        // a surprise disconnect and should raise the alarm.
-        this.conn.finalise();
-        this._updatePauseBtn();
+        this._finaliseConnection();
         if (this.emptyState) {
             const p = this.emptyState.querySelector('p');
             if (p) p.textContent = 'Connected. Waiting for first RX log…';
@@ -2193,12 +2258,7 @@ class MeshCoreApp {
         this.updateStatus('Connected (repeater)', 'connected');
         this._showRepeaterConsole(true);
         this._setActiveTransportBtn('serial', 'Disconnect', () => this.disconnect());   // repeaters are USB-only
-        this._updateSoundHighlight();
-        this._collecting = true;
-        // A fully-established connection: from here a drop we didn't initiate is
-        // a surprise disconnect and should raise the alarm.
-        this.conn.finalise();
-        this._updatePauseBtn();
+        this._finaliseConnection();
         if (this.emptyState) {
             const p = this.emptyState.querySelector('p');
             if (p) p.textContent = 'Connected to a repeater. Waiting for RX log lines…';
@@ -2638,6 +2698,7 @@ class MeshCoreApp {
         const comeBack = !!id && this._canAutoReconnect(id);
         if (!confirmed && !confirm('Restart the device?\n\nThe connection drops while it restarts; '
             + (comeBack ? 'the app reconnects automatically when it is back (about 10 s).' : 'connect again when it is back (after about 10 s).')
+            + (window.AndroidSerial && id?.startsWith('serial:') ? ' Android may ask you then to allow the USB access again.' : '')
             + (mode === 'companion' && !this._companionCli()
                 ? '\n\nNote: with this older firmware a restart can, rarely, wipe the device\'s settings and key on nRF52 boards (e.g. T1000-E, RAK). Keep a backup (export it in the MeshCore app). Firmware v1.18 or newer restarts more safely.'
                 : ''))) return;
@@ -4360,7 +4421,7 @@ class MeshCoreApp {
             // Fold it into the chart bucket cache so the charts show it without a
             // disk re-query. Replay/import skip this — they end with a full disk
             // rebuild of the layers anyway.
-            if (live && this.model.ready) {
+            if (live && this.model.opened) {
                 this.charts.upsert(now, snr, rssi, repeater, type, hash);
             }
         }
@@ -4369,7 +4430,7 @@ class MeshCoreApp {
             // Fold it into the RAM map-cell cache so the wide view shows it
             // immediately, no disk rescan. Replay/import skip this — they end
             // with a full disk rebuild of the layers anyway.
-            if (live && this.model.ready) {
+            if (live && this.model.opened) {
                 this.mapCache.upsert({ lat: loc.lat, lon: loc.lon, snr, rssi, time: now, rawId: repeater });
             }
         }
@@ -4389,7 +4450,7 @@ class MeshCoreApp {
         // Keep the table pager's page count current without a disk count() —
         // replay/import end with an authoritative _loadTablePage instead (and
         // never reach this point).
-        if (this.model.ready) {
+        if (this.model.opened) {
             this.table.noteIngest(hash, canonicalKey, isNewHash);
         }
 
@@ -5987,102 +6048,126 @@ class MeshCoreApp {
 
     // Decide which database this tab uses. Data is isolated per browser tab so
     // two tabs capturing different devices never share a store (#5). Whenever
-    // previous captured data would be brought back — a normal launch, a manual
-    // reload, or an Android renderer-crash rebuild — the user is asked whether to
-    // resume it or start fresh; nothing old is ever shown unannounced. Only an
-    // empty session is continued silently (there's nothing to lose).
+    // previous captured data would be brought back, at a normal launch or after a
+    // manual reload, the user is asked. Only two kinds of session go on silently:
+    // an empty one, and one whose page has died in the Android app.
     async _chooseSession() {
-        const mk = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-        const setTab = id => { try { sessionStorage.setItem('mc_tab', id); } catch (_) {} this._tabId = id; return 'meshcore-capture-' + id; };
+        const adopt = id => {
+            try { sessionStorage.setItem('mc_tab', id); } catch (_) {}
+            this._tabId = id;
+            this._holdTabLock();   // from now on other tabs see that it is in use
+            return DB_PREFIX + id;
+        };
 
-        // The session this tab would continue: the just-crashed one on an Android
-        // renderer rebuild (?recover=1, via mc_last_tab), otherwise the within-tab
-        // reload's id (sessionStorage survives a reload).
-        const isRecover = !!new URLSearchParams(location.search).get('recover');
-        if (isRecover) {
-            // Crash rebuild (Android WebView reloads with ?recover=1): silently
-            // re-adopt the just-crashed session. Strip the flag from the URL first
-            // so a later *manual* reload of this page does NOT also resume
-            // silently — a user-initiated reload must always go through the prompt.
-            try { history.replaceState(null, '', location.pathname + location.hash); } catch (_) {}
-            try {
-                const last = JSON.parse(localStorage.getItem('mc_last_tab') || 'null');
-                if (last && Date.now() - last.beat < 120000) return setTab(last.id);
-            } catch (_) {}
-        }
+        // This page replaces one that has died: silently go on with its session.
+        if (this._recovering) try { return adopt(JSON.parse(localStorage.getItem('mc_last_tab')).id); } catch (_) {}
 
         // Manual reload: sessionStorage survives it, so this is the same tab's
-        // session. Never bring its data back without asking — if it holds data,
-        // prompt to resume or start fresh (declining discards it). An empty
-        // session is continued silently (nothing to lose).
+        // session. "Duplicate tab" copies sessionStorage too, so the copy sees
+        // the ORIGINAL tab's session id here. Continuing it would share one
+        // database between two live captures. A live owner answers the ping; a
+        // plain reload's previous document is gone and can't.
         let cur = null;
         try { cur = sessionStorage.getItem('mc_tab'); } catch (_) {}
-        // "Duplicate tab" copies sessionStorage, so the copy sees the ORIGINAL
-        // tab's session id here. Continuing it would share one database between
-        // two live captures, and declining the prompt below deleted it out from
-        // under the running original. A live owner answers the ping; a plain
-        // reload's previous document is gone and can't, so reloads are unaffected.
         if (cur && await this._sessionLiveElsewhere(cur)) cur = null;
-        if (cur) {
-            const e = this._readReg()[cur];
-            if (e && e.count > 0) {
-                const when = new Date(e.beat).toLocaleString();
-                if (confirm(`Load previously captured data?\n\n${e.count} packets received, last seen ${when}.`)) {
-                    return setTab(cur);
-                }
-                this._deleteSession(cur);     // declined → discard and start fresh
-                return setTab(mk());
+
+        // Never bring data back without asking, nor delete it without asking
+        // again. After a reload that is this tab's own data; otherwise, at a
+        // normal launch, the most recent closed session's. Other sessions with
+        // data (e.g. two tabs that captured two devices) are offered later.
+        const saved = await this._savedSessions(cur);
+        const offer = saved.find(s => s.id === cur) ?? saved[0];
+        if (offer) {
+            const more = saved.length - 1;
+            const load = await this._ask('Load previously captured data?\n\n'
+                + `${packets(offer.count)} received, last seen ${new Date(offer.beat).toLocaleString()}.`
+                + (more ? `\n\n(${more} other saved capture${more > 1 ? 's' : ''} will be offered next time.)` : ''));
+            // The answer may have taken long, and another tab asked the same.
+            if (offer.id !== cur && (await this._liveTabIds())?.has(offer.id)) {
+                if (load) alert('This capture is open in another tab.');
+            } else if (load) {
+                return adopt(offer.id);
+            } else {
+                if (await this._ask(`Delete ${packets(offer.count)} for good?\n\n`
+                    + 'OK deletes them. Cancel keeps them, and you will be asked again another time.')) this._deleteSession(offer.id);
+                else this._updateReg(reg => { if (reg[offer.id]) reg[offer.id].skipped = Date.now(); });
+                if (offer.id === cur) cur = null;
             }
-            return setTab(cur);   // empty session → just keep it
+        }
+        // An empty session of this tab is simply continued.
+        return adopt(cur ?? Date.now().toString(36) + Math.random().toString(36).slice(2, 8));
+    }
+
+    // confirm(), but only while the page is on screen. A browser answers it with
+    // "Cancel" by itself for a page in the background, and also when the user
+    // goes to another tab instead of answering.
+    async _ask(text) {
+        for (;;) {
+            await this._onScreen();
+            const yes = confirm(text);
+            await new Promise(r => setTimeout(r, 100));   // (the page learns a bit later that it is hidden)
+            if (yes || !document.hidden) return yes;
+        }
+    }
+
+    // An animation frame comes only to a page on the screen. And the page gets
+    // drawn with it, before the question stops everything.
+    _onScreen() { return new Promise(r => requestAnimationFrame(() => setTimeout(r))); }
+
+    // The closed sessions that hold data, the one to offer first at the start:
+    // [{ id, count, beat }]. `cur` is this tab's own from before a reload.
+    //
+    // First brings the registry in line with the databases there are. The
+    // browser writes localStorage to disk about once a minute, so a session that
+    // was killed early counts 0 in it or is missing. And when it deletes data
+    // for lack of space, localStorage stays.
+    async _savedSessions(cur) {
+        const live = await this._liveTabIds(), reg = this._readReg(), now = Date.now();
+        live?.delete(cur);   // (held by the page before the reload)
+        // Where that can't be told, a session that was seen a moment ago may be open.
+        const inUse = id => live ? live.has(id) : id !== cur && now - (reg[id]?.beat ?? 0) < 60000;
+
+        let dbs = null;
+        try {
+            dbs = (await indexedDB.databases()).map(d => d.name).filter(n => n.startsWith(DB_PREFIX)).map(n => n.slice(DB_PREFIX.length));
+        } catch (_) {}   // not in every browser
+        const found = {}, empty = [];
+        for (const id of dbs ?? Object.keys(reg)) {
+            if (inUse(id) || reg[id]?.count) continue;
+            const count = await PacketStore.count(DB_PREFIX + id);
+            const beat = reg[id]?.beat ?? parseInt(id.slice(0, 8), 36);   // (an id begins with the time it was made)
+            if (count) found[id] = reg[id] = { beat, count, open: true };
+            else if (count === 0 && now - beat > 10 * 60 * 1000) empty.push(id);
+        }
+        for (const id of empty) this._deleteSession(id);
+        const gone = dbs ? Object.keys(reg).filter(id => !dbs.includes(id) && !inUse(id)) : [];
+        const lost = gone.map(id => reg[id]).filter(e => e?.count);
+        for (const id of gone) delete reg[id];
+        this._updateReg(r => { Object.assign(r, found); for (const id of gone) delete r[id]; });
+        if (lost.length) {
+            await this._onScreen();
+            alert('Captured data has been deleted by the browser:\n\n'
+                + lost.map(e => `${packets(e.count)}, last seen ${new Date(e.beat).toLocaleString()}`).join('\n')
+                + '\n\nBrowsers do that when the device runs short of free space (below about 2 GB). Export the captures you want to keep.');
         }
 
-        // Normal launch: offer to resume the most recent closed session with data.
-        // On Android there is only ever one WebView, so any other session is
-        // closed; in a browser a recently-beating entry may be a live tab, so
-        // require it to be quiet for a while before treating it as resumable.
-        const isAndroid = !!(window.AndroidFiles || window.AndroidScreen || window.AndroidBle);
-        const LIVE = isAndroid ? 3000 : 60000;
-        const reg = this._readReg();
-        const now = Date.now();
-        // A backgrounded capture tab has its heartbeat throttled (chained timers
-        // run ~1×/min, OS sleep stops them entirely), so the beat age alone can
-        // wrongly mark a LIVE tab as closed — then offering its session shares the
-        // DB, and declining deletes it out from under the running tab. Web Locks
-        // survive throttling, so exclude any session a live tab still holds.
-        const live = await this._liveTabIds();
-        const candidates = Object.entries(reg)
-            .filter(([id, e]) => e && e.count > 0 && now - e.beat > LIVE && !live.has(id))
-            .sort((a, b) => b[1].beat - a[1].beat);
-        if (candidates.length) {
-            const [id, e] = candidates[0];
-            const when = new Date(e.beat).toLocaleString();
-            // Other closed sessions with data (e.g. two tabs that captured two
-            // devices) are kept and offered on a later launch — they used to be
-            // deleted here without ever being mentioned.
-            const more = candidates.length - 1;
-            const moreNote = more ? `\n\n(${more} other saved capture${more > 1 ? 's' : ''} will be offered next time.)` : '';
-            if (confirm(`Load previously captured data?\n\n${e.count} packets received, last seen ${when}.${moreNote}`)) {
-                return setTab(id);
-            }
-            this._deleteSession(id);   // declined → discard just this one
-        }
-        this._gcStaleSessions(live);
-        return setTab(mk());
+        const closed = Object.entries(reg).filter(([id]) => !inUse(id));
+        this._uncleanEnd = closed.some(([, e]) => e?.open);
+        return closed.filter(([, e]) => e?.count > 0).map(([id, e]) => ({ id, ...e }))
+            .sort((a, b) => (a.skipped ?? 0) - (b.skipped ?? 0) || b.beat - a.beat);
     }
 
     // Session ids currently held open by a live same-origin tab (each tab holds a
     // `mc-tab-<id>` Web Lock for its lifetime). Web Locks are unaffected by
     // background timer throttling, so this is a reliable "is that tab alive?"
-    // check where the heartbeat timestamp isn't. Empty set if the API is absent.
+    // check where the heartbeat timestamp isn't. Null if the API is absent. The
+    // Android app has one page only, so there any other session is closed.
     async _liveTabIds() {
-        const ids = new Set();
+        if (window.AndroidScreen) return new Set();
         try {
-            if (navigator.locks?.query) {
-                const { held = [] } = await navigator.locks.query();
-                for (const l of held) if (l.name?.startsWith('mc-tab-')) ids.add(l.name.slice(7));
-            }
-        } catch (_) {}
-        return ids;
+            const { held } = await navigator.locks.query();
+            return new Set(held.map(l => l.name).filter(n => n.startsWith('mc-tab-')).map(n => n.slice(7)));
+        } catch (_) { return null; }
     }
 
     // Hold a lock named for this tab's session for the tab's whole lifetime (the
@@ -6128,24 +6213,31 @@ class MeshCoreApp {
     }
 
     _readReg() { try { return JSON.parse(localStorage.getItem('mc_db_reg') || '{}'); } catch (_) { return {}; } }
-    _writeReg(reg) { try { localStorage.setItem('mc_db_reg', JSON.stringify(reg)); } catch (_) {} }
+    _updateReg(change) {
+        const reg = this._readReg();
+        change(reg);
+        try { localStorage.setItem('mc_db_reg', JSON.stringify(reg)); } catch (_) {}
+    }
 
     _deleteSession(id) {
-        try { indexedDB.deleteDatabase('meshcore-capture-' + id); } catch (_) {}
-        const reg = this._readReg(); delete reg[id]; this._writeReg(reg);
+        try { indexedDB.deleteDatabase(DB_PREFIX + id); } catch (_) {}
+        this._updateReg(reg => { delete reg[id]; });
     }
 
     // Mark this session alive and record its packet count, so a later launch can
-    // offer to resume it. Also drops databases left by closed empty sessions.
-    // The recorded count is what the resume prompt keys off, so callers update it
-    // right after the count changes (e.g. after a CSV import) rather than waiting
-    // for the next tick.
+    // offer to resume it. The recorded count is what the resume prompt keys off,
+    // so callers update it right after the count changes (e.g. after a CSV
+    // import) rather than waiting for the next tick. `open` = packets are being
+    // written, so if this is the last word of the session, it was cut short.
     _dbHeartbeat() {
+        if (!this._heartbeat) return;   // not yet, or nothing is stored
         try {
-            localStorage.setItem('mc_last_tab', JSON.stringify({ id: this._tabId, beat: Date.now() }));
-            const reg = this._readReg();
-            reg[this._tabId] = { beat: Date.now(), count: this.totalRxCount || 0 };
-            this._writeReg(reg);
+            const beat = Date.now(), { ready } = this.model;
+            localStorage.setItem('mc_last_tab', JSON.stringify({ id: this._tabId, beat }));
+            this._updateReg(reg => {
+                const count = ready ? this.totalRxCount : reg[this._tabId]?.count ?? 0;   // what is on disk
+                reg[this._tabId] = { beat, count, open: !!this.device || !ready };
+            });
         } catch (_) {}
     }
 
@@ -6160,26 +6252,52 @@ class MeshCoreApp {
     }
 
     _startDbHeartbeat() {
-        this._holdTabLock();   // let other tabs see this session is alive (throttle-proof)
         this._answerSessionPings();
+        this._heartbeat = setInterval(() => { this._dbHeartbeat(); this._checkSaving(); }, 15000);   // runs for the app's lifetime
         this._dbHeartbeat();
-        setInterval(() => this._dbHeartbeat(), 15000);   // runs for the app's lifetime
     }
 
-    // Garbage-collect databases of closed sessions that hold no data (stale and
-    // empty). Sessions that hold data are handled by the resume prompt instead.
-    _gcStaleSessions(live = new Set()) {
-        const reg = this._readReg();
-        const now = Date.now(), STALE = 10 * 60 * 1000;
-        let changed = false;
-        for (const [id, e] of Object.entries(reg)) {
-            if (id === this._tabId || live.has(id)) continue;   // never GC a live tab's DB
-            if (!e || (!e.count && now - (e.beat || 0) > STALE)) {
-                try { indexedDB.deleteDatabase('meshcore-capture-' + id); } catch (_) {}
-                delete reg[id]; changed = true;
-            }
+    // Packets that can't be written to disk wait in memory, and are gone if the
+    // app is closed. Speak up when that has lasted for half a minute, also with
+    // the screen off.
+    _checkSaving() {
+        this._stuckBeats = this.model.stuck ? (this._stuckBeats ?? 0) + 1 : 0;
+        const stuck = this._stuckBeats > 2;
+        if (stuck === !!this._notSaving) return;
+        this._notSaving = stuck;
+        document.getElementById('saveWarn')?.classList.toggle('hidden', !stuck);
+        this._refreshNativeStatus();
+        if (stuck) this._raiseSaveAlarm("Packets can't be saved",
+            'The storage of this device is probably full. The packets are kept in memory for now and will be saved as soon as there is space again. Don\'t close the app before that, or they are lost.');
+        else document.getElementById('saveAlarm')?.classList.add('hidden');
+    }
+
+    _raiseSaveAlarm(title, msg) {
+        const el = document.getElementById('saveAlarm');
+        if (!el) return;
+        el.querySelector('.disconnect-alarm-title').textContent = title;
+        el.querySelector('.disconnect-alarm-msg').textContent = msg;
+        el.classList.remove('hidden');
+        this._playDisconnectAlarm();
+    }
+
+    // The browser had closed the database, because it couldn't write (disk full)
+    // or because the data was deleted, and now it is open again.
+    async _onStorageBack(deleted) {
+        const before = this.totalRxCount;
+        if (deleted) {
+            this.totalRxCount = this.model.saveAgain(
+                this._sentSnrHistory.map(({ time, snr, col, label, lat, lon }) => ({ time, snr, rawId: col, label, lat, lon })));
         }
-        if (changed) this._writeReg(reg);
+        this.contacts.schedulePersist();
+        await this._refreshWideView();   // (saves what has been waiting)
+        this._updateStats();
+        this._dbHeartbeat();
+        this._stuckBeats = 0;
+        this._checkSaving();
+        if (deleted && before) this._raiseSaveAlarm('Captured data was deleted',
+            'The browser has deleted the packets captured so far, most likely because this device is short of free space (below about 2 GB). '
+            + `The last ${this.totalRxCount} of ${before} were still in memory and have been saved again.`);
     }
 
     async _initStore() {
@@ -6196,6 +6314,10 @@ class MeshCoreApp {
             return;
         }
         this.model.onQuotaExceeded = () => this._onStorageQuota();
+        this.model.onBack = deleted => this._onStorageBack(deleted);
+        if (this._uncleanEnd) this.model.startNewLog().then(ok => {
+            if (ok) this._updateReg(reg => { for (const id in reg) if (id !== this._tabId) delete reg[id].open; });
+        });
         try {
             const totals = await this.model.getKV('totals');
             if (totals && Number.isFinite(totals.totalRxCount)) this.totalRxCount = totals.totalRxCount;
@@ -6204,10 +6326,9 @@ class MeshCoreApp {
         // data. This happens for a store first captured by an older build (no
         // 'totals' KV), or one that was resumed once while the counter was absent
         // — _replayWindow then pins totalRxCount to the (0) KV value and the next
-        // flush writes 0 back, making it permanent. With the count stuck at 0 the
-        // heartbeat records 0, so _chooseSession's resume prompt (which keys off
-        // that count) never fires and the session reloads SILENTLY. Derive the
-        // count from disk so the prompt reflects the data that's actually there.
+        // flush writes 0 back, making it permanent. Derive the count from disk, so
+        // that the header and the question at the next start reflect the data
+        // that's actually there.
         if (!this.totalRxCount) {
             try {
                 const n = await this.model.countHashes();
@@ -6215,8 +6336,8 @@ class MeshCoreApp {
             } catch (_) {}
         }
         // Start the heartbeat only after counters are restored, so its first write
-        // records the real packet count — not a transient 0 that would make a
-        // quick reload resume silently (the resume prompt keys off this count).
+        // records the real packet count — not a transient 0 (the question at the
+        // next start keys off this count).
         this._startDbHeartbeat();
         // Restore persisted contacts (names, GPS, types) so the repeater map
         // markers and column names survive a reload / renderer-crash rebuild.
@@ -6321,7 +6442,7 @@ class MeshCoreApp {
         // wipe an imported or resumed historical capture entirely (and ignored
         // Auto-remove "Never"). The batch that failed was put back into the
         // model's buffers and is written by the flush after the prune.
-        if (this._quotaPruning || !this.model.ready) return;
+        if (this._quotaPruning || !this.model.ready || this.model.stuck) return;   // (or it hasn't helped)
         this._quotaPruning = true;
         this.model.obsSpan(-Infinity, Infinity)
             .then(span => {
@@ -7355,24 +7476,27 @@ class MeshCoreApp {
     // with backoff (reusing quickConnect, which handles every transport). Falls
     // back to the disconnect alarm if it can't get back. Only the zero-friction
     // paths (BLE getDevices / saved serial / WiFi) work without a user gesture.
-    // Bluetooth came back (e.g. airplane mode off). If we'd dropped unexpectedly
-    // and want back, restart auto-reconnect — the earlier cycle may have given up
-    // while the adapter was down. Guards: only with auto-reconnect on, only after
-    // a surprise drop (not a manual disconnect), and not while already connected
-    // or mid-reconnect.
-    _onBleAdapterOn() { this._maybeReconnect(); }
 
-    // Kick the reconnect cycle if we want to be connected but aren't, and one
-    // isn't already running. Called when Bluetooth comes back on AND when the
-    // app returns to the foreground — coming back to a dropped session (the
-    // phone throttled BT while backgrounded) should re-try immediately instead
-    // of waiting for the next event. All guards live here so both entry points
-    // agree; start() itself is idempotent.
+    // No (further) attempt to reconnect: the user has to do something.
+    _giveUpReconnect() {
+        this._cancelAutoReconnect();
+        this.updateStatus('Disconnected', 'disconnected');
+        this._playDisconnectAlarm();
+        this._showDisconnectAlarm();
+        this._stopCaptureServiceIfIdle();
+    }
+
+    // Try to reconnect now, if we want to be connected but aren't. Called when
+    // Bluetooth is turned on (e.g. airplane mode off), when something is plugged
+    // into the phone, and when the page returns to the foreground: a session that
+    // dropped meanwhile shouldn't wait for the next try, or may have given up.
+    // Guards: only with auto-reconnect on, only after a surprise drop (not a
+    // manual disconnect), and not while already connected.
     _maybeReconnect() {
-        if (!this._autoReconnect || !this.conn.lastDropWasSurprise) return;
         // A cycle already running may be waiting up to a minute for its next
         // try (keepGoing) — try right away instead.
         if (this.reconnect.active) { this.reconnect.kick(); return; }
+        if (!this._autoReconnect || !this.conn.lastDropWasSurprise) return;
         if (this.device || this.serialPort) return;
         if (!this._lastConnectedId || !this._canAutoReconnect(this._lastConnectedId)) return;
         this.reconnect.start();
@@ -7465,7 +7589,7 @@ class MeshCoreApp {
         // collapse to just the recent RAM tail after a long capture.
         const visibleHashes = displayCutoff
             ? Array.from(this.model.recentValues()).filter(d => d.lastSeen >= displayCutoff).length
-            : (this.model.ready ? this.table.hashCount : this.model.recentSize);
+            : (this.model.opened ? this.table.hashCount : this.model.recentSize);
         this.activeHashesEl.textContent = visibleHashes;
         this.totalRxEl.textContent = this.totalRxCount;
         const visibleRepeaters = displayCutoff
@@ -7629,7 +7753,8 @@ class MeshCoreApp {
         const msgFilter = this._msgFilter.toLowerCase().trim();
         // An export narrowed by the message or repeater filter leaves the rest of
         // the capture unsaved — it must not disarm the "unsaved packets" guard.
-        const filteredExport = !!msgFilter || this.selection.filterActive;
+        // Nor must one made while the database can't be read.
+        const filteredExport = !!msgFilter || this.selection.filterActive || (this.model.opened && !useDisk);
 
         // One row per (hash, repeater) observation, sorted chronologically.
         // Source the full history from disk when available; otherwise the RAM
@@ -8067,6 +8192,7 @@ class MeshCoreApp {
             else if (mode === 'disconnect') text = '(🔊) ' + text;   // alarm-only → parenthesised
             else if (mode !== 'off') text = '🔊 ' + text;
         }
+        if (this._notSaving) text = "⚠ Packets can't be saved — " + text;
         try { window.AndroidScreen?.setStatus?.(text); } catch (e) {}
     }
 
@@ -8287,6 +8413,7 @@ class MeshCoreApp {
             if (this._autoReconnect && id && this._canAutoReconnect(id)) { this.reconnect.start(); this._startPairingWatch(); }
             else this._showDisconnectAlarm();
         }
+        this._dbHeartbeat();
         // Settled disconnected with no reconnect running → tear down the
         // Android foreground service so its ongoing "Disconnected" notification
         // goes away (the user knows; keeping an un-dismissable notice is just
@@ -8298,6 +8425,7 @@ class MeshCoreApp {
     // and not mid-reconnect. A later connect restarts it. No-op off-Android.
     _stopCaptureServiceIfIdle() {
         if (this.device || this.serialPort || this.reconnect.active || this._restartPending) return;
+        this._forgetCapture();
         try { window.AndroidScreen?.stopCapture?.(); } catch (_) {}
     }
 }

@@ -91,7 +91,7 @@ export class TableCache {
         let rows = [...m.entries()]
             .filter(([, data]) => !data._stub && (!cutoff || data.firstSeen >= cutoff))
             .sort(([, a], [, b]) => b.firstSeen - a.firstSeen);
-        if (this.#page === 0 && this.#model.ready && rows.length > this.#pageSize) {
+        if (this.#page === 0 && this.#model.opened && rows.length > this.#pageSize) {
             rows = rows.slice(0, this.#pageSize);
         }
         return rows;

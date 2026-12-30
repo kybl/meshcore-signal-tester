@@ -93,6 +93,11 @@ class SerialBridge(private val activity: MainActivity) {
     }
 
     @JavascriptInterface
+    fun askAgain(reqId: String, vendorId: Int, productId: Int) {
+        activity.main.post { activity.serial.askAgain(reqId, vendorId, productId) }
+    }
+
+    @JavascriptInterface
     fun open(reqId: String, portId: String, baudRate: Int) {
         activity.checkBatteryOptimization()
         activity.main.post {

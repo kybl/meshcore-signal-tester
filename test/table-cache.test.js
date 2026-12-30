@@ -11,7 +11,7 @@ import { TableCache } from '../table-cache.js';
 // obs: Map hash → [{rawId, time, snr, rssi, ...}]; recent: Map hash → row entry.
 function stubModel({ hashes = [], obs = new Map(), recent = new Map(), ready = true } = {}) {
     return {
-        ready,
+        ready, opened: ready,
         flush: async () => {},
         countHashes: async () => hashes.length,
         pageHashes: async (offset, limit) => hashes.slice(offset, offset + limit),

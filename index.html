@@ -13,7 +13,7 @@
         else if(_s==="large")document.documentElement.classList.add("ui-large");
         else if(_s==="larger")document.documentElement.classList.add("ui-larger");
     }catch(e){}</script>
-    <script src="native-bridge.js?v=17"></script>
+    <script src="native-bridge.js?v=18"></script>
     <script type="importmap">
     { "imports": { "three": "./vendor/three.module.js?v=1" } }
     </script>
@@ -24,8 +24,8 @@
          mismatch silently downloads the file twice. The list is kept in sync
          by test/modulepreload.test.js (run `node --test` after changing any
          import or ?v= cache buster). -->
-    <link rel="modulepreload" href="app.js?v=507">
-    <link rel="modulepreload" href="capture-model.js?v=8">
+    <link rel="modulepreload" href="app.js?v=508">
+    <link rel="modulepreload" href="capture-model.js?v=9">
     <link rel="modulepreload" href="chart-cache.js?v=2">
     <link rel="modulepreload" href="chart-zoom.js?v=1">
     <link rel="modulepreload" href="column-key.js?v=2">
@@ -38,14 +38,14 @@
     <link rel="modulepreload" href="geo.js?v=1">
     <link rel="modulepreload" href="map-cache.js?v=4">
     <link rel="modulepreload" href="maplod.js?v=4">
-    <link rel="modulepreload" href="packet-store.js?v=26">
+    <link rel="modulepreload" href="packet-store.js?v=27">
     <link rel="modulepreload" href="phone-position.js?v=1">
     <link rel="modulepreload" href="radio-presets.js?v=3">
     <link rel="modulepreload" href="selection-model.js?v=1">
-    <link rel="modulepreload" href="signal3d.js?v=167">
+    <link rel="modulepreload" href="signal3d.js?v=168">
     <link rel="modulepreload" href="storage.js?v=1">
-    <link rel="modulepreload" href="table-cache.js?v=4">
-    <link rel="modulepreload" href="time-windows.js?v=3">
+    <link rel="modulepreload" href="table-cache.js?v=5">
+    <link rel="modulepreload" href="time-windows.js?v=4">
     <link rel="modulepreload" href="vendor/meshcore-decoder.js?v=6">
     <link rel="modulepreload" href="vendor/three.module.js?v=1">
     <link rel="modulepreload" href="vendor/controls/MapControls.js?v=1">
@@ -93,6 +93,7 @@
                 <div class="header-stats">
                     <span class="hstat"><span class="hstat-label">Active</span> <span id="activeHashes">0</span><span class="help-icon" data-help="active">?</span></span>
                     <span class="hstat"><span class="hstat-label">Total RX</span> <span id="totalRx">0</span><span class="help-icon" data-help="totalrx">?</span></span>
+                    <span id="saveWarn" class="loc-source-warn hidden">⚠ packets can't be saved<span class="help-icon" data-help="save-warn">?</span></span>
                     <span class="hstat"><span class="hstat-label">Repeaters</span> <span id="totalRepeaters">0</span><span class="help-icon" data-help="repeaters-count">?</span></span>
                     <span class="hstat"><span class="hstat-label">Rate</span> <span id="packetRate">—</span><span class="hstat-unit">/min</span><span class="help-icon" data-help="rate">?</span></span>
                     <span class="hstat" id="contactsHstat" style="display:none"><span class="hstat-label">Contacts</span> <span id="contactsCount">0</span><span class="help-icon" data-help="contacts">?</span></span>
@@ -436,9 +437,10 @@
             <p class="help-modal-intro">Connects to a MeshCore companion radio (Bluetooth, USB, or — in the Android app — WiFi) or a MeshCore repeater (USB) and monitors incoming mesh packets in real time — tracking which packets were received, via which repeaters, and with what signal quality. The <b>Discover nodes</b> button sends an active discovery request so nearby nodes announce themselves and report the signal quality they measured for you; everything else is passive listening.</p>
 
             <div class="help-section-title">Getting started</div>
-            <p>Click <b>Connect Bluetooth</b> (or <b>Connect USB</b> for a wired serial connection, or <b>Connect WiFi</b> in the Android app) and select your MeshCore device. The Bluetooth list also shows radios that were given a Bluetooth name of their own (firmware v1.19.0+) — and possibly other gadgets that use the same Bluetooth service. If the device you picked doesn't answer, the status says <b>Connected, no answer yet</b>: either it isn't a MeshCore companion, or it is still waiting for its PIN. Packet data appears automatically as the device picks up mesh traffic. Previously used devices (Bluetooth, USB and WiFi) appear as quick-connect buttons. Click any <b>section title</b> to collapse or expand that section. Use <b>⏹ Stop / ▶ Resume</b> to suspend data collection without disconnecting — collection pauses automatically on disconnect and resumes on reconnect.</p>
-            <p>Use <b>Import CSV</b> / <b>Export CSV</b> to save the captured packets to a file and reload them later (you can select several CSV files at once and they're merged into one session), and <b>Clear data</b> to wipe the current session. Captured data is also saved automatically as you go, so if you reload the page or the app restarts it offers to resume the previous session. If an established connection drops unexpectedly — cable unplugged, device reset, or out of range — a full-screen <b>alarm</b> warns you that data collection has stopped (a deliberate disconnect or a restart from <b>Radio tools</b> won't trigger it).</p>
-            <p>Tick <b>Auto-reconnect</b> (next to the connect buttons) to have the app quietly retry the last device a few times after such an unexpected drop, instead of alarming straight away. This works where a reconnect can happen <i>without</i> a manual confirmation: in the Android app (Bluetooth, USB or WiFi), and over USB in desktop Chrome/Edge. Over <b>Bluetooth in a browser</b> you have to pick the device each time, for privacy reasons, so the alarm comes right away. (In desktop Chrome/Edge the experimental setting <code>chrome://flags/#enable-web-bluetooth-new-permissions-backend</code> changes that.) In a mobile browser the option is hidden.</p>
+            <p>Click <b>Connect Bluetooth</b> (or <b>Connect USB</b> for a wired serial connection, or <b>Connect WiFi</b> in the Android app) and select your MeshCore device. The Bluetooth list also shows radios that were given a Bluetooth name of their own (firmware v1.19.0+) — and possibly other gadgets that use the same Bluetooth service. If the device you picked doesn't answer, the status says <b>Connected, no answer yet</b>: either it isn't a MeshCore companion, or it is still waiting for its PIN. Packet data appears automatically as the device picks up mesh traffic. Previously used devices (Bluetooth, USB and WiFi) appear as quick-connect buttons. Click any <b>section title</b> to collapse or expand that section. Use <b>⏹ Stop / ▶ Resume</b> to suspend data collection without disconnecting — collection pauses automatically on disconnect and resumes on reconnect, unless you had stopped it yourself.</p>
+            <p>Use <b>Import CSV</b> / <b>Export CSV</b> to save the captured packets to a file and reload them later (you can select several CSV files at once and they're merged into one session), and <b>Clear data</b> to wipe the current session. Captured data is also saved automatically as you go, so if you reload the page or the app restarts it offers to resume the previous session. (If you decline, it asks whether to delete that data; otherwise it will offer it again another time.) Should the device run out of storage, an alarm tells you that packets can't be saved. If an established connection drops unexpectedly — cable unplugged, device reset, or out of range — a full-screen <b>alarm</b> warns you that data collection has stopped (a deliberate disconnect or a restart from <b>Radio tools</b> won't trigger it).</p>
+            <p>Tick <b>Auto-reconnect</b> (next to the connect buttons) to have the app quietly retry the last device after such an unexpected drop, instead of alarming straight away — a few times in a browser, and until you disconnect in the Android app. This works where a reconnect can happen <i>without</i> a manual confirmation: in the Android app (Bluetooth, USB or WiFi), and over USB in desktop Chrome/Edge. Over <b>Bluetooth in a browser</b> you have to pick the device each time, for privacy reasons, so the alarm comes right away. (In desktop Chrome/Edge the experimental setting <code>chrome://flags/#enable-web-bluetooth-new-permissions-backend</code> changes that.) In a mobile browser the option is hidden. When a <b>USB</b> radio has been unplugged, Android asks you to allow the access again before the app can reconnect.</p>
+            <p>If you leave a capture over USB running in a browser tab in the background for hours, <b>pin the tab</b>: the browser may otherwise unload it to save memory.</p>
 
             <div class="help-section-title">What you can connect to</div>
             <p>The app auto-detects the device — you don't pick a type. A <b>companion radio</b> (Bluetooth, USB, or WiFi in the Android app) pushes every received packet fully decoded, which is the richest source. A <b>repeater</b> (USB only) instead exposes a text CLI the app drives; how much it can report depends on its firmware (see below).</p>
@@ -523,7 +525,15 @@
             <button id="disconnectAlarmClose" class="btn-primary">Dismiss</button>
         </div>
     </div>
+    <div id="saveAlarm" class="disconnect-alarm hidden">
+        <div class="disconnect-alarm-box">
+            <div class="disconnect-alarm-icon">⚠️</div>
+            <div class="disconnect-alarm-title"></div>
+            <div class="disconnect-alarm-msg"></div>
+            <button id="saveAlarmClose" class="btn-primary">Dismiss</button>
+        </div>
+    </div>
 
-    <script type="module" src="app.js?v=507"></script>
+    <script type="module" src="app.js?v=508"></script>
 </body>
 </html>

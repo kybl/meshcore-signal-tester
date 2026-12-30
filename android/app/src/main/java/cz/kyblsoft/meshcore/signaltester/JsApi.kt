@@ -91,6 +91,12 @@ class JsApi(webView: WebView) {
         eval("window.__mcSerialDisconnected(${q(portId)})")
     }
 
+    /** A USB device was plugged in, or the user has answered whether the app may
+     *  use one ([SerialManager.askAgain]), so a reconnect should try at once. */
+    fun usbChanged() {
+        eval("window.__mcUsbChanged && window.__mcUsbChanged()")
+    }
+
     /** Deliver a chunk of bytes received from the WiFi/TCP socket. */
     fun wifiData(base64Value: String) {
         eval("window.__mcWifiData(${q(base64Value)})")

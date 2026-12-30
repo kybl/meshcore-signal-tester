@@ -18,7 +18,7 @@
 // The store is injectable (constructor option) so the model is unit-testable in
 // Node without IndexedDB — see test/capture-model.test.js.
 
-import { PacketStore } from './packet-store.js?v=26';
+import { PacketStore } from './packet-store.js?v=27';
 
 export class CaptureModel {
     #recent = new Map();     // hash → packet aggregate (the RAM window)
@@ -28,13 +28,18 @@ export class CaptureModel {
     #hashBuf = [];           // pending per-hash payload records
     #flushTimer = null;
     #flushMs;
-    #ready = false;          // disk store opened OK
+    #opened = false;         // disk store opened OK
+    #lost  = false;          // …but the browser has closed it; it is being reopened
     #dead  = false;          // disk store failed to open — RAM-only session
+    #failing = false;        // the last attempt to write to disk has failed
     #dataVer = 0;            // bumped whenever new records land on disk
     #epoch = 0;              // bumped by clearAll — a failed write from before must not come back
 
     // Called when the disk store hits the storage quota (forwarded from it).
     onQuotaExceeded = null;
+    // Called with (deleted) when the disk store is back after the browser had
+    // closed it; deleted = without the data it held (see saveAgain).
+    onBack = null;
     // Supplies the totals object persisted to the 'totals' KV with each
     // scheduled flush (the resume prompt keys off the count in it).
     totalsProvider = null;
@@ -44,8 +49,14 @@ export class CaptureModel {
         this.#flushMs = flushMs;
     }
 
-    get ready()   { return this.#ready; }
+    // Can the full history be read and written right now? Not before the disk
+    // store is open, nor while the browser has closed it.
+    get ready()   { return this.#opened && !this.#lost; }
+    get opened()  { return this.#opened; }
     get dead()    { return this.#dead; }
+    // Are there packets waiting in memory because they can't be written to disk?
+    get stuck()   { return this.#failing && (!this.#lost || this.#waiting); }
+    get #waiting() { return !!(this.#obsBuf.length || this.#sentBuf.length || this.#hashBuf.length); }
     get dataVer() { return this.#dataVer; }
     get lastError() { return this.#store.lastError; }
 
@@ -59,10 +70,19 @@ export class CaptureModel {
             this.#obsBuf = []; this.#sentBuf = []; this.#hashBuf = [];
             return false;
         }
-        this.#ready = true;
+        this.#opened = true;
         this.#store.onQuotaExceeded = () => this.onQuotaExceeded?.();
+        this.#store.onLost = () => { this.#lost = this.#failing = true; };
+        this.#store.onBack = deleted => {
+            this.#lost = false;
+            this.onBack?.(deleted);
+            this.#failing = this.#waiting;
+        };
         return true;
     }
+
+    // See PacketStore.startNewLog.
+    startNewLog() { return this.#store.startNewLog(); }
 
     // ---- recent RAM window --------------------------------------------------
     // Explicitly windowed: these see only the newest packets, NEVER the full
@@ -99,10 +119,11 @@ export class CaptureModel {
         if (this.#flushTimer || this.#dead) return;
         this.#flushTimer = setTimeout(() => {
             this.#flushTimer = null;
-            if (!this.#ready) {
-                // DB not open yet (startup): keep buffering and retry. If the
-                // open failed, open() set #dead and cleared the buffers.
-                if (!this.#dead && (this.#obsBuf.length || this.#sentBuf.length || this.#hashBuf.length)) this.#scheduleFlush();
+            if (!this.ready) {
+                // DB not open yet (startup), or closed by the browser: keep
+                // buffering and retry. If the open failed, open() set #dead and
+                // cleared the buffers.
+                if (!this.#dead && this.#waiting) this.#scheduleFlush();
                 return;
             }
             this.#writeBuffers();
@@ -110,42 +131,46 @@ export class CaptureModel {
     }
 
     // Hand every buffered record to the store, starting all the IndexedDB
-    // transactions synchronously (no await between them). A batch whose write
-    // fails (typically the storage quota) goes back into its buffer for the
-    // next flush — after the host has pruned — instead of being lost; each
-    // record gets a few tries so a persistently failing store can't grow the
-    // buffers without bound.
-    #writeBuffers() {
-        const obs  = this.#obsBuf;  this.#obsBuf  = [];
-        const sent = this.#sentBuf; this.#sentBuf = [];
-        const hs   = this.#hashBuf; this.#hashBuf = [];
-        const ep = this.#epoch;
-        if (hs.length)   this.#store.putHashesMerge(hs).then(ok => { if (ok === false) this.#requeue('hash', hs, ep); });   // before obs: readers join obs → hashes
-        if (obs.length)  this.#store.putObs(obs).then(r => { if (Array.isArray(r) && !r.length) this.#requeue('obs', obs, ep); });
-        if (sent.length) this.#store.putSent(sent).then(ok => { if (ok === false) this.#requeue('sent', sent, ep); });
-        if (obs.length || sent.length || hs.length) this.#dataVer++;
-        this.#writeTotals();
-    }
-
-    #writeTotals() {
+    // transactions synchronously (no await between them).
+    async #writeBuffers() {
+        const { hashes, obs, sent, epoch } = this.#takeBuffers();
+        if (!hashes.length && !obs.length && !sent.length) return;
         const totals = this.totalsProvider?.();
-        if (totals) this.#store.setKV('totals', totals);
+        const [hashesOk, obsWritten, sentOk] = await Promise.all([
+            !hashes.length || this.#store.putHashesMerge(hashes),   // before obs: readers join obs → hashes
+            !obs.length    || this.#store.putObs(obs),
+            !sent.length   || this.#store.putSent(sent),
+            totals && this.#store.setKV('totals', totals),
+        ]);
+        const failed = {
+            hashes: hashesOk === false ? hashes : [],
+            obs:    Array.isArray(obsWritten) && !obsWritten.length ? obs : [],
+            sent:   sentOk === false ? sent : [],
+        };
+        this.#failing = this.#putBack(failed, epoch);
     }
 
-    static #MAX_WRITE_TRIES = 3;
-    #requeue(kind, recs, epoch) {
-        if (this.#dead || epoch !== this.#epoch) return;
-        const keep = [];
-        for (const r of recs) {
-            const tries = (r.__tries ?? 0) + 1;
-            if (tries >= CaptureModel.#MAX_WRITE_TRIES) continue;   // give up on this record
-            Object.defineProperty(r, '__tries', { value: tries, configurable: true, writable: true, enumerable: false });
-            keep.push(r);
-        }
-        if (!keep.length) return;
-        const buf = kind === 'obs' ? this.#obsBuf : kind === 'sent' ? this.#sentBuf : this.#hashBuf;
-        buf.unshift(...keep);
+    #takeBuffers() {
+        if (this.#flushTimer) { clearTimeout(this.#flushTimer); this.#flushTimer = null; }
+        const batch = { hashes: this.#hashBuf, obs: this.#obsBuf, sent: this.#sentBuf, epoch: this.#epoch };
+        if (this.#waiting) this.#dataVer++;
+        this.#hashBuf = []; this.#obsBuf = []; this.#sentBuf = [];
+        return batch;
+    }
+
+    // What couldn't be written (disk full, storage quota) goes back into its
+    // buffer for the next flush instead of being lost. Only so much of it,
+    // though: a store that never takes it must not use up the memory. True if
+    // there was anything.
+    static #MAX_WAITING = 200_000;
+    #putBack({ hashes, obs, sent }, epoch) {
+        if (epoch !== this.#epoch || !(hashes.length || obs.length || sent.length)) return false;
+        const back = (recs, buf) => recs.concat(buf).slice(-CaptureModel.#MAX_WAITING);
+        this.#hashBuf = back(hashes, this.#hashBuf);
+        this.#obsBuf  = back(obs, this.#obsBuf);
+        this.#sentBuf = back(sent, this.#sentBuf);
         this.#scheduleFlush();
+        return true;
     }
 
     // Write everything buffered NOW, without awaiting — for the page being
@@ -154,32 +179,36 @@ export class CaptureModel {
     // throttling), and an OS kill of the backgrounded WebView lost them. Should
     // it fail, it is left to the next flush, if the page lives to see it.
     persistNow() {
-        if (!this.#ready || this.#dead) return;
-        if (this.#flushTimer) { clearTimeout(this.#flushTimer); this.#flushTimer = null; }
-        const hashes = this.#hashBuf; this.#hashBuf = [];
-        const obs    = this.#obsBuf;  this.#obsBuf  = [];
-        const sent   = this.#sentBuf; this.#sentBuf = [];
-        const ep = this.#epoch;
-        if (hashes.length || obs.length || sent.length) this.#dataVer++;
-        this.#store.putNow({ hashes, obs, sent, totals: this.totalsProvider?.() }).then(ok => {
-            if (ok) return;
-            this.#requeue('hash', hashes, ep);
-            this.#requeue('obs', obs, ep);
-            this.#requeue('sent', sent, ep);
-        });
+        if (!this.ready) return;
+        const { epoch, ...batch } = this.#takeBuffers();
+        this.#store.putNow({ ...batch, totals: this.totalsProvider?.() })
+            .then(ok => { if (!ok) this.#putBack(batch, epoch); });
     }
 
     // Flush buffered writes to disk immediately (so a following query sees the
     // newest packets). Used before export and before each live wide-view refresh.
     async flush() {
-        if (!this.#ready) return;
-        if (this.#flushTimer) { clearTimeout(this.#flushTimer); this.#flushTimer = null; }
-        const dirty = this.#hashBuf.length || this.#obsBuf.length || this.#sentBuf.length;
-        const ep = this.#epoch;
-        if (this.#hashBuf.length) { const h = this.#hashBuf; this.#hashBuf = []; if (await this.#store.putHashesMerge(h) === false) this.#requeue('hash', h, ep); }
-        if (this.#obsBuf.length)  { const o = this.#obsBuf;  this.#obsBuf  = []; const r = await this.#store.putObs(o); if (Array.isArray(r) && !r.length) this.#requeue('obs', o, ep); }
-        if (this.#sentBuf.length) { const s = this.#sentBuf; this.#sentBuf = []; if (await this.#store.putSent(s) === false) this.#requeue('sent', s, ep); }
-        if (dirty) { this.#dataVer++; this.#writeTotals(); }
+        if (this.ready) await this.#writeBuffers();
+    }
+
+    // The disk store came back empty (onBack): have what memory still holds
+    // written again. Of the packets that is the recent window, with one
+    // observation per packet and repeater; `sent` are the outgoing-SNR records
+    // the host still has. Returns the number of observations.
+    saveAgain(sent) {
+        const key = r => `${r.hash}|${r.rawId}|${r.time}`;
+        const waiting = new Set(this.#obsBuf.map(key)), sentWaiting = new Set(this.#sentBuf.map(key));
+        for (const [hash, d] of this.#recent) {
+            this.#hashBuf.push({ hash, firstSeen: d.firstSeen, type: d.type ?? null, meta: d.meta ?? null });
+            for (const r of d.repeaters.values()) {
+                const obs = { time: r.time, hash, rawId: r.rawId, rawHex: r.rawHex ?? null,
+                    snr: r.snr ?? null, rssi: r.rssi ?? null, lat: r.lat ?? null, lon: r.lon ?? null,
+                    ...(r.remoteSnr != null ? { remoteSnr: r.remoteSnr } : {}) };
+                if (!waiting.has(key(obs))) this.#obsBuf.push(obs);
+            }
+        }
+        for (const r of sent) if (!sentWaiting.has(key(r))) this.#sentBuf.push(r);
+        return this.#obsBuf.length;
     }
 
     // ---- full on-disk history (async) ---------------------------------------
@@ -208,8 +237,8 @@ export class CaptureModel {
     clearAll() {
         this.#epoch++;
         this.#recent.clear();
-        this.#obsBuf = []; this.#sentBuf = []; this.#hashBuf = [];
-        if (this.#flushTimer) { clearTimeout(this.#flushTimer); this.#flushTimer = null; }
+        this.#takeBuffers();
+        this.#failing = this.#lost;
         return this.#store.clearAll?.();
     }
 }
