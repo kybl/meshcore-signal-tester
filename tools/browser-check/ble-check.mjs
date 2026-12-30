@@ -739,6 +739,16 @@ const scenarios = {
             check('…which works', await w.connect(), await w.status());
             await w.drop();
             check('a lost link raises the alarm at once, not after trying in vain', await w.disconnected(1000) && await w.alarm(), `${await w.status()}, alarm ${await w.alarm()}`);
+            // Nor does it try when the user comes back to the tab.
+            const back = () => w.page.evaluate(async () => {
+                document.dispatchEvent(new Event('visibilitychange'));
+                await new Promise(r => setTimeout(r, 700));
+                return !window.__mcApp.reconnect.active && document.getElementById('statusText').textContent === 'Disconnected';
+            });
+            await w.page.click('#disconnectAlarmClose', { timeout: 3000 });
+            const listed = await back();
+            await w.page.click('.forget-btn', { timeout: 3000 });
+            check('…nor when coming back to the page, with the radio still in the list or removed from it', listed && await w.saved() === '' && await back(), await w.status());
         });
     },
 
