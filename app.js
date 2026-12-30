@@ -1,8 +1,8 @@
 // MeshCore Signal Tester Application
 import { MeshCoreDecoder, Utils } from './vendor/meshcore-decoder.js?v=6';
-import { Signal3DMap } from './signal3d.js?v=168';
-import { CaptureModel } from './capture-model.js?v=9';
-import { PacketStore } from './packet-store.js?v=27';
+import { Signal3DMap } from './signal3d.js?v=169';
+import { CaptureModel } from './capture-model.js?v=10';
+import { PacketStore } from './packet-store.js?v=28';
 import { TableCache } from './table-cache.js?v=5';
 import { ChartCache } from './chart-cache.js?v=2';
 import { MapCache } from './map-cache.js?v=4';
@@ -512,7 +512,11 @@ class MeshCoreApp {
         document.getElementById('disconnectBtn')?.addEventListener('click', () => this.disconnect());
 
         document.getElementById('disconnectAlarmClose')?.addEventListener('click', () => this._hideDisconnectAlarm());
-        document.getElementById('saveAlarmClose')?.addEventListener('click', () => document.getElementById('saveAlarm').classList.add('hidden'));
+        document.getElementById('saveAlarmClose')?.addEventListener('click', () => {
+            this._deletedNote = null;
+            this._madeRoom = 0;
+            document.getElementById('saveAlarm').classList.add('hidden');
+        });
     }
 
     _setupTableInteractions() {
@@ -1271,7 +1275,7 @@ class MeshCoreApp {
             'totalrx':
                 'All packet arrivals this session. The same packet heard via two different repeaters counts as two.',
             'save-warn':
-                'The app can\'t write the packets to disk, most likely because the storage of this device is full. They are kept in memory and will be saved as soon as there is space again. If the app is closed before that, they are lost.',
+                'The app can\'t write the packets to disk, most likely because the storage of this device is full. They are kept in memory and will be saved as soon as there is space again. If the app is closed before that, they are lost. (An export contains them, too.)',
             'repeaters-count':
                 'Distinct repeaters visible in the current display window. More may be stored but hidden.',
             'contacts':
@@ -1317,7 +1321,7 @@ class MeshCoreApp {
             'nav-no-pos-device':
                 '"Center on me" follows the MeshCore device\'s position (per the "Packet position from" setting), but none is known — no device is connected, or the connected device has no GPS fix and no configured position.',
             'loc-warn-phone':
-                'Packets are being captured WITHOUT a position: the app doesn\'t know where this phone / computer is now. Either location is not enabled/allowed, or a GPS fix hasn\'t arrived yet, or the last position is too old: when the updates stop, the app uses it for another 30 s if you were moving, otherwise for 2 minutes. (In a browser, updates stop while the page is hidden behind another tab or window; there the position of a computer that wasn\'t moving stays valid.) An error of several kilometers (±) means that the app is allowed only an approximate location. Packets are stored and measured normally, but they will not appear on the 3D map. Enable (precise) location with the button on the 3D map, or wait for a GPS fix.',
+                'Packets are being captured WITHOUT a position: the app doesn\'t know where this phone / computer is now. Either location is not enabled/allowed, or a GPS fix hasn\'t arrived yet, or the last position is too old: when the updates stop, the app uses it for another 30 s if you were moving, otherwise for 2 minutes. (In a browser, updates stop while the page is hidden behind another tab or window; there the position of a computer that wasn\'t moving stays valid.) An error of a kilometer or more (±) means that this phone knows its position only roughly: the app is allowed only an approximate location, or GPS is off. Packets are stored and measured normally, but they will not appear on the 3D map. Enable (precise) location with the button on the 3D map, check that GPS is turned on, or wait for a GPS fix.',
             'loc-warn-device':
                 'Packets are being captured WITHOUT a position: the connected MeshCore device reports none — it has no GPS fix and no configured position. Packets are stored and measured normally, but they will not appear on the 3D map.',
             'loc-source':
@@ -1487,10 +1491,11 @@ class MeshCoreApp {
     }
 
     // The first step of every connection the user starts. It supersedes the
-    // automatic reconnect, including the one still to come after a restart:
-    // that would connect while the user is choosing a device, and then there
-    // would be two connections.
+    // automatic reconnect, including the one still to come after a restart or
+    // when the page that has died was replaced: that would connect while the
+    // user is choosing a device, and then there would be two connections.
     _beginManualConnect() {
+        this._recovering = false;
         this._cancelAutoReconnect();
         this._cancelRestart();
         this._resetConnectBtn();   // nothing is "Reconnecting…" any more
@@ -1852,7 +1857,8 @@ class MeshCoreApp {
     // (see _resumeCapture).
     _rememberCapture() {
         this._stoppedByUser = !this._collecting;
-        if (window.__MESHCORE_NATIVE__) Store.set('capture', JSON.stringify({ device: this._lastConnectedId, stopped: this._stoppedByUser }));
+        if (window.__MESHCORE_NATIVE__) Store.set('capture', JSON.stringify({
+            device: this._lastConnectedId, stopped: this._stoppedByUser, neighbors: [...this._neighborSeen] }));
     }
 
     _forgetCapture() { if (window.__MESHCORE_NATIVE__) Store.set('capture', 'null'); }
@@ -1867,6 +1873,7 @@ class MeshCoreApp {
         if (was?.device && !keepsDying) {
             this._lastConnectedId = was.device;
             this._stoppedByUser = was.stopped;
+            this._neighborSeen = new Map(was.neighbors);
             this.conn.finalise();
             this.onDisconnected();
             return;
@@ -2477,6 +2484,7 @@ class MeshCoreApp {
         const prev = this._neighborSeen.get(fullId) ?? 0;
         if (heardEpoch <= prev + 2000) return;   // same reading (allow 1 s rounding jitter)
         this._neighborSeen.set(fullId, heardEpoch);
+        if (this._collecting) this._rememberCapture();
         const snr = snrX4 / 4;
         const hash = 'nbr-' + fullId + '-' + heardEpoch;
         this._ingestPacket(hash, fullId, 'Repeater Neighbour', null, snr, null,
@@ -6082,17 +6090,16 @@ class MeshCoreApp {
             const load = await this._ask('Load previously captured data?\n\n'
                 + `${packets(offer.count)} received, last seen ${new Date(offer.beat).toLocaleString()}.`
                 + (more ? `\n\n(${more} other saved capture${more > 1 ? 's' : ''} will be offered next time.)` : ''));
-            // The answer may have taken long, and another tab asked the same.
-            if (offer.id !== cur && (await this._liveTabIds())?.has(offer.id)) {
-                if (load) alert('This capture is open in another tab.');
-            } else if (load) {
-                return adopt(offer.id);
-            } else {
-                if (await this._ask(`Delete ${packets(offer.count)} for good?\n\n`
-                    + 'OK deletes them. Cancel keeps them, and you will be asked again another time.')) this._deleteSession(offer.id);
-                else this._updateReg(reg => { if (reg[offer.id]) reg[offer.id].skipped = Date.now(); });
-                if (offer.id === cur) cur = null;
-            }
+            // An answer may take long. Another tab has asked the same, perhaps,
+            // and is using this capture by now.
+            const free = async () => !(await this._liveTabIds())?.has(offer.id);
+            if (load && await free()) return adopt(offer.id);
+            const del = !load && await free() && await this._ask(`Delete ${packets(offer.count)} for good?\n\n`
+                + 'OK deletes them. Cancel keeps them, and you will be asked again another time.');
+            if (del && await free()) this._deleteSession(offer.id);
+            else if (load || del) alert('This capture is open in another tab.');
+            else this._updateReg(reg => { if (reg[offer.id]) reg[offer.id].skipped = Date.now(); });
+            if (offer.id === cur) cur = null;
         }
         // An empty session of this tab is simply continued.
         return adopt(cur ?? Date.now().toString(36) + Math.random().toString(36).slice(2, 8));
@@ -6119,8 +6126,9 @@ class MeshCoreApp {
     //
     // First brings the registry in line with the databases there are. The
     // browser writes localStorage to disk about once a minute, so a session that
-    // was killed early counts 0 in it or is missing. And when it deletes data
-    // for lack of space, localStorage stays.
+    // was killed early counts 0 in it or is missing, and one that was cleared
+    // may still count. And when it deletes data for lack of space, localStorage
+    // stays.
     async _savedSessions(cur) {
         const live = await this._liveTabIds(), reg = this._readReg(), now = Date.now();
         live?.delete(cur);   // (held by the page before the reload)
@@ -6133,11 +6141,14 @@ class MeshCoreApp {
         } catch (_) {}   // not in every browser
         const found = {}, empty = [];
         for (const id of dbs ?? Object.keys(reg)) {
-            if (inUse(id) || reg[id]?.count) continue;
-            const count = await PacketStore.count(DB_PREFIX + id);
-            const beat = reg[id]?.beat ?? parseInt(id.slice(0, 8), 36);   // (an id begins with the time it was made)
-            if (count) found[id] = reg[id] = { beat, count, open: true };
-            else if (count === 0 && now - beat > 10 * 60 * 1000) empty.push(id);
+            if (inUse(id)) continue;
+            const count = await PacketStore.count(DB_PREFIX + id), known = reg[id];
+            const beat = known?.beat ?? parseInt(id.slice(0, 8), 36);   // (an id begins with the time it was made)
+            if (count && !known?.count) found[id] = reg[id] = { beat, count, open: true };
+            else if (count === 0) {
+                if (known) known.count = 0;   // (Auto-remove has done its job, for instance)
+                if (now - beat > 10 * 60 * 1000) empty.push(id);
+            }
         }
         for (const id of empty) this._deleteSession(id);
         const gone = dbs ? Object.keys(reg).filter(id => !dbs.includes(id) && !inUse(id)) : [];
@@ -6262,23 +6273,26 @@ class MeshCoreApp {
     // the screen off.
     _checkSaving() {
         this._stuckBeats = this.model.stuck ? (this._stuckBeats ?? 0) + 1 : 0;
+        if (this._serviceKept && !this.model.stuck) this._stopCaptureServiceIfIdle();
         const stuck = this._stuckBeats > 2;
         if (stuck === !!this._notSaving) return;
         this._notSaving = stuck;
         document.getElementById('saveWarn')?.classList.toggle('hidden', !stuck);
         this._refreshNativeStatus();
-        if (stuck) this._raiseSaveAlarm("Packets can't be saved",
-            'The storage of this device is probably full. The packets are kept in memory for now and will be saved as soon as there is space again. Don\'t close the app before that, or they are lost.');
-        else document.getElementById('saveAlarm')?.classList.add('hidden');
+        this._showSaveAlarm(stuck);
     }
 
-    _raiseSaveAlarm(title, msg) {
+    // The alarm about the captured data: that packets can't be saved, as long as
+    // that lasts, and what has been deleted, until the user has read it.
+    _showSaveAlarm(sound) {
         const el = document.getElementById('saveAlarm');
         if (!el) return;
-        el.querySelector('.disconnect-alarm-title').textContent = title;
-        el.querySelector('.disconnect-alarm-msg').textContent = msg;
-        el.classList.remove('hidden');
-        this._playDisconnectAlarm();
+        el.querySelector('.disconnect-alarm-title').textContent = this._notSaving ? "Packets can't be saved" : 'Captured data was deleted';
+        el.querySelector('.disconnect-alarm-msg').textContent = [this._deletedNote, this._notSaving &&
+            'The storage of this device is probably full. The packets are kept in memory for now and will be saved as soon as there is space again. Don\'t close the app before that, or they are lost.'
+        ].filter(Boolean).join(' ');
+        el.classList.toggle('hidden', !this._deletedNote && !this._notSaving);
+        if (sound) this._playDisconnectAlarm();
     }
 
     // The browser had closed the database, because it couldn't write (disk full)
@@ -6295,9 +6309,10 @@ class MeshCoreApp {
         this._dbHeartbeat();
         this._stuckBeats = 0;
         this._checkSaving();
-        if (deleted && before) this._raiseSaveAlarm('Captured data was deleted',
-            'The browser has deleted the packets captured so far, most likely because this device is short of free space (below about 2 GB). '
-            + `The last ${this.totalRxCount} of ${before} were still in memory and have been saved again.`);
+        if (!deleted || !before) return;
+        this._deletedNote = 'The browser has deleted the packets captured so far, most likely because this device is short of free space (below about 2 GB). '
+            + `The last ${this.totalRxCount} of ${before} were still in memory and have been saved again.`;
+        this._showSaveAlarm(true);
     }
 
     async _initStore() {
@@ -6437,11 +6452,11 @@ class MeshCoreApp {
     }
 
     _onStorageQuota() {
-        // Disk full: make room by deleting the OLDEST quarter of the stored
-        // time span — measured on the data, not the wall clock, which would
-        // wipe an imported or resumed historical capture entirely (and ignored
-        // Auto-remove "Never"). The batch that failed was put back into the
-        // model's buffers and is written by the flush after the prune.
+        // Packets can't be written: make room by deleting the OLDEST quarter of
+        // the stored time span — measured on the data, not the wall clock,
+        // which would wipe an imported or resumed historical capture entirely
+        // (and ignored Auto-remove "Never"). The batch that failed was put back
+        // into the model's buffers and is written by the flush after the prune.
         if (this._quotaPruning || !this.model.ready || this.model.stuck) return;   // (or it hasn't helped)
         this._quotaPruning = true;
         this.model.obsSpan(-Infinity, Infinity)
@@ -6449,7 +6464,16 @@ class MeshCoreApp {
                 if (!span || !(span.max > span.min)) return 0;
                 return this.model.pruneOlderThan(span.min + (span.max - span.min) / 4);
             })
-            .then(n => { if (n) this._afterDiskPrune(n); return this.model.flush(); })
+            .then(n => {
+                if (n) {
+                    this._afterDiskPrune(n);
+                    this._madeRoom = (this._madeRoom ?? 0) + n;
+                    this._deletedNote = `The storage is full, so the oldest ${packets(this._madeRoom)} of this capture have been deleted to make room for new ones. `
+                        + 'To keep the others, free some space on this device, or export the capture.';
+                    this._showSaveAlarm(true);
+                }
+                return this.model.flush();
+            })
             .catch(e => console.warn('Quota prune failed:', e))
             .finally(() => { this._quotaPruning = false; });
     }
@@ -6605,7 +6629,7 @@ class MeshCoreApp {
         // it would otherwise stay null until the next Display change, freezing the
         // charts. Re-establish it here too, in case no packet arrives to do so.
         if (this.model.ready && !this.charts.hasBase) this.charts.ensureBase();
-        const lifetime = this.windows.ramWindowMs(this.model.ready);
+        const lifetime = this.windows.ramWindowMs(this.model.opened);
         const toRemove = [];
         for (const [hash, data] of this.model.recentEntries()) {
             if (now - data.lastSeen > lifetime) toRemove.push(hash);
@@ -7705,15 +7729,15 @@ class MeshCoreApp {
 
     _updateExportBtn() {
         if (!this.exportCsvBtn) return;
-        this.exportCsvBtn.disabled = !!this._importing || (this.model.recentSize === 0 && !this.model.ready);
+        this.exportCsvBtn.disabled = !!this._importing || !this._canExport();
         this._exportTitle ??= this.exportCsvBtn.title;
         this.exportCsvBtn.title = this._importing ? 'Available when the import has finished' : this._exportTitle;
     }
 
+    _canExport() { return this.model.ready || this.model.recentSize > 0 || this.model.stuck; }
+
     async _exportCsv() {
-        if (this._importing) return;
-        const useDisk = this.model.ready;
-        if (this.model.recentSize === 0 && !useDisk) return;
+        if (this._importing || !this._canExport()) return;
 
         // Building the CSV for a big capture (reading every observation off
         // disk, then serialising) can take several seconds before the save
@@ -7728,7 +7752,7 @@ class MeshCoreApp {
         this._setExportPreparing(true);
         await new Promise(r => setTimeout(r, 0));
         try {
-            await this._buildAndSaveCsv(useDisk);
+            await this._buildAndSaveCsv();
         } finally {
             this._setExportPreparing(false);
             if (btn) { btn.textContent = prevText; btn.disabled = prevDisabled; }
@@ -7746,53 +7770,66 @@ class MeshCoreApp {
         if (importBtn && !this._importing) importBtn.disabled = on;
     }
 
-    async _buildAndSaveCsv(useDisk) {
-        // Flush any buffered writes so the export reflects everything captured.
-        if (useDisk) await this.model.flush();
+    // Everything captured, for an export: from disk or, while that can't be read,
+    // what memory still holds (all = false). `hashes` has the type/meta, once
+    // per hash.
+    async _gatherCapture() {
+        await this.model.flush();     // (which may find out that the disk is full)
+        const unwritten = await this.model.unwritten();
+        const sentRow = r => ({ time: r.time, snr: r.snr, col: r.rawId, label: r.label, lat: r.lat, lon: r.lon });
+        let obs = [], hashes = new Map(), sent = [], all = this.model.ready;
+        // What couldn't be written to disk (by now that may have worked).
+        const addUnwritten = () => {
+            if (!unwritten.obs.length && !unwritten.sent.length) return;
+            const obsKey = o => `${o.hash}|${o.rawId}|${o.time}`, sentKey = r => `${r.col}|${r.time}`;
+            const have = new Set(obs.map(obsKey)), haveSent = new Set(sent.map(sentKey));
+            for (const o of unwritten.obs) if (!have.has(obsKey(o))) obs.push(o);
+            for (const r of unwritten.sent.map(sentRow)) if (!haveSent.has(sentKey(r))) sent.push(r);
+        };
+        if (all) try {
+            await this.model.eachObs(-Infinity, Infinity, r => { obs.push(r); });
+            await this.model.eachSent(-Infinity, Infinity, r => { sent.push(sentRow(r)); });
+            addUnwritten();
+            for (const h of new Set(obs.map(o => o.hash))) {
+                const rec = await this.model.getHash(h);
+                if (rec) hashes.set(h, rec);
+            }
+            all = this.model.ready;
+        } catch (e) { all = false; }  // closed by the browser in the middle
+        if (!all) {
+            obs = []; hashes = new Map(); sent = [...this._sentSnrHistory];
+            for (const [hash, d] of this.model.recentEntries()) {
+                hashes.set(hash, d);
+                for (const r of d.repeaters.values()) obs.push({ ...r, hash, rawHex: r.rawHex || d.rawHex });
+            }
+            addUnwritten();
+        }
+        for (const h of unwritten.hashes) if (!hashes.has(h.hash)) hashes.set(h.hash, h);
+        return { obs, hashes, sent, all: all || !this.model.opened };
+    }
+
+    async _buildAndSaveCsv() {
+        const capture = await this._gatherCapture();
+        if (!capture.all && !confirm('The saved packets can\'t be read at the moment, most likely because the storage of this device is full.\n\n'
+            + 'Export only the latest ones, which are still in memory?')) return;
 
         const msgFilter = this._msgFilter.toLowerCase().trim();
         // An export narrowed by the message or repeater filter leaves the rest of
         // the capture unsaved — it must not disarm the "unsaved packets" guard.
         // Nor must one made while the database can't be read.
-        const filteredExport = !!msgFilter || this.selection.filterActive || (this.model.opened && !useDisk);
+        const filteredExport = !!msgFilter || this.selection.filterActive || !capture.all;
 
-        // One row per (hash, repeater) observation, sorted chronologically.
-        // Source the full history from disk when available; otherwise the RAM
-        // window. Each row carries its own rawHex (per-path) and the per-hash
-        // type/meta loaded once.
+        // One row per (hash, repeater) observation, sorted chronologically. Each
+        // carries its own rawHex (per-path).
         const allRows = [];
-        let sentSource = this._sentSnrHistory;
-        if (useDisk) {
-            const obsAll = [];
-            await this.model.eachObs(-Infinity, Infinity, r => obsAll.push(r));
-            const hashCache = new Map();
-            for (const h of new Set(obsAll.map(o => o.hash))) {
-                const rec = await this.model.getHash(h);
-                if (rec) hashCache.set(h, rec);
-            }
-            for (const o of obsAll) {
-                const col = this._resolveColReadonly(o.rawId);
-                const hm = hashCache.get(o.hash) ?? {};
-                const rep = { rawId: o.rawId, snr: o.snr, rssi: o.rssi, remoteSnr: o.remoteSnr,
-                              rawHex: o.rawHex, lat: o.lat, lon: o.lon, time: o.time };
-                const data = { type: hm.type, meta: hm.meta, firstSeen: hm.firstSeen,
-                               rawHex: o.rawHex, repeaters: new Map([[col, rep]]) };
-                if (msgFilter && !this._rowMatchesFilter(data, msgFilter)) continue;
-                if (this.selection.filterActive && !this.selection.matchesFilter(col)) continue;
-                allRows.push({ hash: o.hash, data, col, rep });
-            }
-            const sent = [];
-            await this.model.eachSent(-Infinity, Infinity, r =>
-                sent.push({ time: r.time, snr: r.snr, col: r.rawId, label: r.label, lat: r.lat, lon: r.lon }));
-            sentSource = sent;
-        } else {
-            for (const [hash, data] of this.model.recentEntries()) {
-                if (msgFilter && !this._rowMatchesFilter(data, msgFilter)) continue;
-                for (const [col, rep] of data.repeaters) {
-                    if (this.selection.filterActive && !this.selection.matchesFilter(col)) continue;
-                    allRows.push({ hash, data, col, rep });
-                }
-            }
+        for (const o of capture.obs) {
+            const col = this._resolveColReadonly(o.rawId);
+            const hm = capture.hashes.get(o.hash) ?? {};
+            const data = { type: hm.type, meta: hm.meta, firstSeen: hm.firstSeen,
+                           rawHex: o.rawHex, repeaters: new Map([[col, o]]) };
+            if (msgFilter && !this._rowMatchesFilter(data, msgFilter)) continue;
+            if (this.selection.filterActive && !this.selection.matchesFilter(col)) continue;
+            allRows.push({ hash: o.hash, data, col, rep: o });
         }
         allRows.sort((a, b) => (a.rep.time ?? 0) - (b.rep.time ?? 0));
 
@@ -7815,7 +7852,7 @@ class MeshCoreApp {
             snr:       rep.snr,
             remoteSnr: rep.remoteSnr,
             rssi:      rep.rssi,
-            rawHex:    rep.rawHex || data.rawHex,
+            rawHex:    rep.rawHex,
             lat:       rep.lat,
             lon:       rep.lon,
             text:      data.meta?.text,
@@ -7826,7 +7863,7 @@ class MeshCoreApp {
         const csv = buildCsv({
             contacts: [...contactsToExport.values()],
             observations,
-            sentRows: sentSource,
+            sentRows: capture.sent,
         });
         const suggestedName = `meshcore-signal-tester-${new Date().toISOString().slice(0, 19).replace('T', '_').replace(/:/g, '-')}.csv`;
 
@@ -7915,6 +7952,10 @@ class MeshCoreApp {
     async _importCsvFiles(files) {
         files = Array.from(files || []).filter(Boolean);
         if (!files.length) return;
+        if (this.model.opened && !this.model.ready) {   // (what is saved already couldn't be told apart)
+            alert('Can\'t import now: saved packets can\'t be read at the moment, most likely because the storage of this device is full.');
+            return;
+        }
         // An export is being built: let it finish first (Android's staged
         // import can arrive at any moment; the Import button is disabled).
         while (this._exportPreparing) await new Promise(r => setTimeout(r, 100));
@@ -7992,7 +8033,8 @@ class MeshCoreApp {
         } finally {
             if (importBtn) { importBtn.textContent = prevBtnText; importBtn.disabled = false; }
             this.statusEl?.classList.remove('importing');
-            if (this.statusTextEl && prevStatus != null) this.statusTextEl.textContent = prevStatus;
+            // (it may have changed meanwhile)
+            if (this.statusTextEl) this.statusTextEl.textContent = this._lastStatusText ?? prevStatus;
         }
     }
 
@@ -8422,10 +8464,14 @@ class MeshCoreApp {
     }
 
     // Stop the native foreground service when nothing needs it: not connected
-    // and not mid-reconnect. A later connect restarts it. No-op off-Android.
+    // nor about to be, and no packets waiting for free space (see _checkSaving),
+    // which would be lost if Android ended the app. A later connect restarts it.
+    // No-op off-Android.
     _stopCaptureServiceIfIdle() {
-        if (this.device || this.serialPort || this.reconnect.active || this._restartPending) return;
+        if (this.device || this.serialPort || this._serialOpenToken || this.reconnect.active || this._restartPending) return;
         this._forgetCapture();
+        this._serviceKept = this.model.stuck;
+        if (this._serviceKept) return;
         try { window.AndroidScreen?.stopCapture?.(); } catch (_) {}
     }
 }

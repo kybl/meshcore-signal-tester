@@ -794,7 +794,44 @@ const scenarios = {
             await on(note => localStorage.setItem('capture', note), note);
             await w.open(); await w.dies(); await sleep(1500);
             check('…nor for a capture before the last start', await idle(), await w.status());
+
+            // The next new page takes 2 s to load the packets captured so far,
+            // and the user doesn't wait for that.
+            await w.page.addInitScript(() => {
+                let app;
+                Object.defineProperty(window, '__mcApp', { get: () => app, set(a) {
+                    app = a;
+                    const was = a.model.eachObs;
+                    a.model.eachObs = async function (...args) { await new Promise(r => setTimeout(r, 2000)); return was.apply(this, args); };
+                } });
+            });
+            await setAuto(false); await w.connect(); await w.settled(); await w.dies();
+            const early = await w.connect() && await on(() => !window.__mcApp._startupDone);
+            await w.page.waitForFunction(() => window.__mcApp._startupDone); await sleep(700);
+            const got = await w.got(); await w.packet();
+            check('connected by hand while the new page is still loading: it stays connected',
+                early && /^Connected \(/.test(await w.status()) && await w.got() === got + 1 && await on(() => window.__capturing !== false), `${early}, ${await w.status()}`);
             check('no errors', !w.errors.length && !w.dialogs.some(d => d && !/^Load previously captured data/.test(d)), [...w.errors, ...w.dialogs].join(' | '));
+        }, { android: true });
+    },
+
+    async 'the Android app when the storage is full'(check) {
+        await world(new Radio(), async w => {
+            const on = (fn, ...args) => w.page.evaluate(fn, ...args);
+            await w.connect(); await w.settled();
+            await on(async () => {
+                const { PacketStore } = await import(performance.getEntriesByType('resource').find(e => /packet-store\.js/.test(e.name)).name);
+                const was = PacketStore.prototype._write;
+                PacketStore.prototype._write = async () => false;
+                window.__space = () => { PacketStore.prototype._write = was; };
+            });
+            await w.packet(); await on(() => window.__mcApp.model.flush());
+            await w.disconnect(); await sleep(300);
+            check('packets that can\'t be saved: Android goes on running the app, also disconnected', await on(() => window.__capturing === true), await w.status());
+            check('…but nothing would be connected again', await on(() => localStorage.getItem('capture')) === 'null');
+            await on(async () => { window.__space(); await window.__mcApp.model.flush(); window.__mcApp._checkSaving(); });
+            check('…until they are saved', await on(() => window.__capturing === false && !window.__mcApp.model.stuck));
+            check('no errors', !w.errors.length && !w.dialogs.some(d => d), [...w.errors, ...w.dialogs].join(' | '));
         }, { android: true });
     },
 

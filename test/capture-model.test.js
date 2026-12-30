@@ -3,7 +3,7 @@
 // as a stub, so the buffering/flush semantics are testable in Node without
 // IndexedDB. `node --test`.
 
-import { test } from 'node:test';
+import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { CaptureModel } from '../capture-model.js';
 
@@ -28,10 +28,16 @@ function stubStore({ openOk = true } = {}) {
 
 const tick = ms => new Promise(r => setTimeout(r, ms));
 
+// A model that can't write goes on trying. After a failed test, too, and then
+// `node --test` would never end.
+const models = [];
+const model = opts => { const m = new CaptureModel(opts); models.push(m); return m; };
+afterEach(() => { for (const m of models.splice(0)) m.clearAll(); });
+
 // ---- recent window ----------------------------------------------------------
 
 test('recent window: set/get/has/delete/size/iteration/clear', () => {
-    const m = new CaptureModel({ store: stubStore() });
+    const m = model({ store: stubStore() });
     m.recentSet('h1', { a: 1 });
     m.recentSet('h2', { a: 2 });
     assert.equal(m.recentSize, 2);
@@ -46,7 +52,7 @@ test('recent window: set/get/has/delete/size/iteration/clear', () => {
 });
 
 test('raw storage is not reachable from outside (private fields)', () => {
-    const m = new CaptureModel({ store: stubStore() });
+    const m = model({ store: stubStore() });
     // No enumerable/own property exposes the Map or the store.
     for (const k of Object.keys(m)) {
         assert.ok(!(m[k] instanceof Map), `own key ${k} leaks a Map`);
@@ -58,7 +64,7 @@ test('raw storage is not reachable from outside (private fields)', () => {
 
 test('flush(): hashes land before obs, then sent; dataVer bumps once', async () => {
     const store = stubStore();
-    const m = new CaptureModel({ store, flushMs: 60_000 });   // timer won't fire in-test
+    const m = model({ store, flushMs: 60_000 });   // timer won't fire in-test
     await m.open('db');
     m.bufferObservation({ hash: 'h', time: 1 }, { hash: 'h', firstSeen: 1 });
     m.bufferObservation({ hash: 'h', time: 2 }, null);
@@ -76,7 +82,7 @@ test('flush(): hashes land before obs, then sent; dataVer bumps once', async () 
 
 test('flush() before open() is a no-op (buffers kept for later)', async () => {
     const store = stubStore();
-    const m = new CaptureModel({ store, flushMs: 60_000 });
+    const m = model({ store, flushMs: 60_000 });
     m.bufferObservation({ hash: 'h', time: 1 }, null);
     await m.flush();
     assert.deepEqual(store.calls, [], 'nothing may hit the store before open');
@@ -87,7 +93,7 @@ test('flush() before open() is a no-op (buffers kept for later)', async () => {
 
 test('scheduled flush fires after flushMs and persists totalsProvider()', async () => {
     const store = stubStore();
-    const m = new CaptureModel({ store, flushMs: 15 });
+    const m = model({ store, flushMs: 15 });
     m.totalsProvider = () => ({ totalRxCount: 7 });
     await m.open('db');
     m.bufferObservation({ hash: 'h', time: 1 }, null);
@@ -101,7 +107,7 @@ test('scheduled flush fires after flushMs and persists totalsProvider()', async 
 
 test('failed open → dead model: buffers dropped, write-through no-ops', async () => {
     const store = stubStore({ openOk: false });
-    const m = new CaptureModel({ store, flushMs: 5 });
+    const m = model({ store, flushMs: 5 });
     m.bufferObservation({ hash: 'pre', time: 1 }, null);   // buffered pre-open
     const ok = await m.open('db');
     assert.equal(ok, false);
@@ -118,7 +124,7 @@ test('failed open → dead model: buffers dropped, write-through no-ops', async 
 
 test('clearAll() wipes the recent window, buffers and disk', async () => {
     const store = stubStore();
-    const m = new CaptureModel({ store, flushMs: 60_000 });
+    const m = model({ store, flushMs: 60_000 });
     await m.open('db');
     m.recentSet('h', {});
     m.bufferObservation({ hash: 'h', time: 1 }, { hash: 'h', firstSeen: 1 });
@@ -131,7 +137,7 @@ test('clearAll() wipes the recent window, buffers and disk', async () => {
 
 test('quota callback is forwarded from the store', async () => {
     const store = stubStore();
-    const m = new CaptureModel({ store });
+    const m = model({ store });
     await m.open('db');
     let hits = 0;
     m.onQuotaExceeded = () => hits++;
@@ -141,7 +147,7 @@ test('quota callback is forwarded from the store', async () => {
 
 test('persistNow writes buffered data (and totals) immediately, without waiting for the flush timer', async () => {
     const store = stubStore();
-    const m = new CaptureModel({ store, flushMs: 60_000 });
+    const m = model({ store, flushMs: 60_000 });
     m.totalsProvider = () => ({ totalRxCount: 3 });
     await m.open('db');
     const obs = { time: 1, hash: 'h', rawId: '5E' }, hash = { hash: 'h', firstSeen: 1 }, sent = { time: 2 };
@@ -152,13 +158,13 @@ test('persistNow writes buffered data (and totals) immediately, without waiting 
     m.persistNow();
     assert.deepEqual(now(), [{ hashes: [hash], obs: [obs], sent: [sent], totals: { totalRxCount: 3 } }], 'written synchronously, all at once');
     m.persistNow();
-    assert.deepEqual(now()[1], { hashes: [], obs: [], sent: [], totals: { totalRxCount: 3 } }, 'nothing left to write the second time');
+    assert.equal(now().length, 1, 'nothing left to write the second time');
 });
 
 test('what persistNow fails to write is left to the next flush', async () => {
     const store = stubStore();
     store.putNow = () => Promise.resolve(false);   // e.g. a hash that is already on disk
-    const m = new CaptureModel({ store, flushMs: 5 });
+    const m = model({ store, flushMs: 5 });
     await m.open('db');
     m.bufferObservation({ time: 1, hash: 'h', rawId: '5E' }, { hash: 'h', firstSeen: 1 });
     m.bufferSent({ time: 2 });
@@ -176,7 +182,7 @@ test('a batch whose write fails (disk full, quota) is retried until it works', a
     let fail = 0;
     const written = [];
     store.putObs = r => { if (fail-- > 0) return Promise.resolve([]); for (const o of r) written.push(o.time); return Promise.resolve(r); };
-    const m = new CaptureModel({ store, flushMs: 5 });
+    const m = model({ store, flushMs: 5 });
     await m.open('db');
     m.bufferObservation({ time: 1, hash: 'a' });
     m.bufferObservation({ time: 2, hash: 'b' });
@@ -187,6 +193,23 @@ test('a batch whose write fails (disk full, quota) is retried until it works', a
     await tick(120);
     assert.deepEqual(written, [1, 2, 3], 'all of them, in order, once');
     assert.equal(m.stuck, false);
+
+    // While it fails, only a few are tried at a time. Then all of them get written.
+    const sizes = [];
+    const put = store.putObs;
+    store.putObs = r => { sizes.push(r.length); return put(r); };
+    written.length = 0;
+    fail = Infinity;
+    for (let i = 0; i < 2000; i++) m.bufferObservation({ time: i, hash: 'a' });
+    await m.flush();
+    assert.equal((await m.unwritten()).obs.length, 2000);
+    await m.flush();
+    await m.flush();
+    assert.deepEqual(sizes, [2000, 500, 500]);
+    fail = 0;
+    await m.flush();
+    assert.deepEqual([written.length, written[0], written[1999], (await m.unwritten()).obs.length], [2000, 0, 1999, 0]);
+    store.putObs = put;
 
     // Only so many wait for a store that never takes them, the newest ones.
     fail = Infinity;
@@ -199,7 +222,7 @@ test('a batch whose write fails (disk full, quota) is retried until it works', a
 
 test('the browser closes the database: packets wait until it is open again', async () => {
     const store = stubStore();
-    const m = new CaptureModel({ store, flushMs: 5 });
+    const m = model({ store, flushMs: 5 });
     await m.open('db');
     store.onLost();
     assert.deepEqual([m.ready, m.opened, m.dead], [false, true, false]);
@@ -233,7 +256,7 @@ test('the browser closes the database: packets wait until it is open again', asy
 
 test('the browser has deleted the data: what memory still holds is written again', async () => {
     const store = stubStore();
-    const m = new CaptureModel({ store, flushMs: 60_000 });
+    const m = model({ store, flushMs: 60_000 });
     await m.open('db');
     const a1 = { time: 1, hash: 'a', rawId: '5E', rawHex: 'aa', snr: 5, rssi: -80, lat: 50, lon: 14 };
     const a2 = { time: 2, hash: 'a', rawId: '8A', rawHex: 'ab', snr: null, rssi: null, lat: null, lon: null, remoteSnr: 3 };
@@ -255,9 +278,39 @@ test('the browser has deleted the data: what memory still holds is written again
     assert.deepEqual(wrote('putHashesMerge').map(h => [h.hash, h.firstSeen, h.type]), [['b', 9, null], ['a', 1, 'Advert'], ['b', 9, null]]);
 });
 
+test('unwritten() misses nothing, also while something is being written', async () => {
+    const store = stubStore();
+    let settle;
+    store.putObs = () => new Promise(res => { settle = res; });
+    store.putHashesMerge = () => Promise.resolve(false);
+    store.putSent = () => Promise.resolve(false);
+    const m = model({ store, flushMs: 5 });
+    await m.open('db');
+    const obs = { time: 1, hash: 'a' }, hash = { hash: 'a', firstSeen: 1 }, sent = { time: 2 }, all = { hashes: [hash], obs: [obs], sent: [sent] };
+    m.bufferObservation(obs, hash);
+    m.bufferSent(sent);
+    await tick(15);                 // the scheduled write is running
+    const flushed = m.flush(), meanwhile = m.unwritten();
+    m.flush();                      // (somebody else's)
+    store.putObs = () => Promise.resolve([]);
+    settle([]);                     // …and fails
+    await flushed;
+    assert.deepEqual(await m.unwritten(), all);
+    assert.deepEqual(await meanwhile, all);
+    (await m.unwritten()).obs.pop();
+    assert.equal((await m.unwritten()).obs.length, 1, 'only a copy');
+
+    store.putNow = () => new Promise(res => { settle = res; });
+    m.persistNow();
+    const later = m.unwritten();
+    settle(false);
+    assert.deepEqual(await later, all);
+    m.clearAll();
+});
+
 test('flush() also persists the totals', async () => {
     const store = stubStore();
-    const m = new CaptureModel({ store });
+    const m = model({ store });
     m.totalsProvider = () => ({ total: 7 });
     await m.open('db');
     m.bufferObservation({ time: 1, hash: 'a' });
@@ -269,7 +322,7 @@ test('a failed write that settles after clearAll() is not re-queued', async () =
     const store = stubStore();
     let release;
     store.putObs = r => { store.calls.push(['putObs', r.length]); return new Promise(res => { release = () => res([]); }); };
-    const m = new CaptureModel({ store, flushMs: 5 });
+    const m = model({ store, flushMs: 5 });
     await m.open('db');
     m.bufferObservation({ time: 1, hash: 'a' });
     await tick(15);                 // write in flight

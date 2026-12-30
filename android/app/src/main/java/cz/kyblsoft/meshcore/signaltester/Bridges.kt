@@ -171,6 +171,10 @@ class GeoBridge(private val activity: MainActivity) {
     @JavascriptInterface
     fun hasPermission(): Boolean = activity.hasLocationPermission()
 
+    /** …and for the precise location, not only the approximate one? */
+    @JavascriptInterface
+    fun hasPrecise(): Boolean = Permissions.hasPreciseLocation(activity)
+
     @JavascriptInterface
     fun startUpdates() {
         // Request the runtime location permission first (mirrors the BLE/USB

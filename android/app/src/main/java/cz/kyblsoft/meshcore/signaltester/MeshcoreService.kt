@@ -113,11 +113,12 @@ class MeshcoreService : Service() {
         private const val CHANNEL_ID = "capture"
         private const val NOTIF_ID = 1
 
+        // (All of this is used on the main thread only.)
+
         // Latest connection-status line reported by the web app, mirrored into
-        // the notification. Volatile so the binder thread that calls
-        // updateStatus() and the service both see a consistent value.
-        @Volatile private var statusText: String? = null
-        @Volatile private var running = false
+        // the notification.
+        private var statusText: String? = null
+        private var running = false
 
         // Whether the running foreground-service type set already includes
         // `location`. See onStartCommand for why this matters.
@@ -137,6 +138,9 @@ class MeshcoreService : Service() {
         }
 
         fun stop(context: Context) {
+            // Now, not in onDestroy: Android removes the notification first, and
+            // updateStatus() in between would bring it back for good.
+            running = false
             context.stopService(Intent(context, MeshcoreService::class.java))
         }
 

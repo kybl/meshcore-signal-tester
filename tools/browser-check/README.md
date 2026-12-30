@@ -39,7 +39,10 @@ yesterday's data stays visible with a 1 h Display window (import and resume),
 discover rows keep their type, and a theme flip recolours the SNR/RSSI cells.
 Later additions: a saved capture is deleted only after a second question, one
 that the browser deletes during the capture raises an alarm and is saved again,
-and a USB radio plugged in again waits for Android's permission.
+a full storage costs no more packets than necessary and an export then contains
+those that couldn't be saved, two tabs never share a capture, packets get no
+outdated position of the phone or computer, and a USB radio plugged in again
+waits for Android's permission.
 
 `ble-check.mjs` puts a fake companion radio behind Chromium's Web Bluetooth (the
 DevTools domain `BluetoothEmulation`) and watches what the app sends it: that
@@ -52,10 +55,10 @@ that after "Restart device" there is one connection again, or none if the user
 disconnects meanwhile. Some scenarios run the Android app's page:
 `native-bridge.js`, with a stand-in for the native code behind it. They check
 that a capture goes on with the screen off (packets are saved, nothing is
-drawn), and that a page replacing one that has died gets the radio back. The
-script imitates two habits of Chrome the emulation lacks: frames go to the
-object that made the subscription, and a write is refused while another one is
-under way.
+drawn), that a page replacing one that has died gets the radio back, and that
+the app isn't let go while packets wait for space on a full storage. The script
+imitates two habits of Chrome the emulation lacks: frames go to the object that
+made the subscription, and a write is refused while another one is under way.
 Pass part of a scenario's name to run only that one; `APP_ROOT=<dir>` runs it on
 another version of the app, to compare. It needs Chromium's *headless shell*.
 

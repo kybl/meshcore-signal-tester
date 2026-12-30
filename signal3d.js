@@ -10,7 +10,7 @@ import { MapControls } from './vendor/controls/MapControls.js?v=1';
 import { colsOverlap } from './column-key.js?v=2';
 import { formatWhen } from './time-windows.js?v=4';
 import { lonLatToTile, tileToLatLon } from './geo.js?v=1';
-import { PhonePosition } from './phone-position.js?v=1';
+import { PhonePosition } from './phone-position.js?v=2';
 
 const PLANE_SIZE     = 100;   // world units, longest plane edge
 const MAX_HEIGHT     = 12;    // world units for strongest signal
@@ -180,7 +180,7 @@ export class Signal3DMap {
         this._pinGroups = [];
         this._userLoc      = null;
         this._phone        = new PhonePosition({   // is _userLoc still where we are?
-            native:  !!window.__MESHCORE_NATIVE__,
+            android: !!window.__MESHCORE_NATIVE__ || /Android/i.test(navigator.userAgent),
             resting: () => !!window.AndroidGeo?.isResting?.(),
         });
         this._watchId      = null;
@@ -586,7 +586,7 @@ export class Signal3DMap {
 
     _bindButton() {
         this.btnEl?.addEventListener('click', () => {
-            if (this._watchId != null && this._phone.rough) { window.AndroidGeo?.askPrecise?.(); return; }
+            if (this._watchId != null && this._phone.rough) { window.AndroidGeo?.askPrecise?.(); return; }   // "Allow precise location"
             this._stopWatching();   // a quiet one after an error, still without an answer
             this.startWatching();
         });
@@ -651,16 +651,23 @@ export class Signal3DMap {
                 clearTimeout(failTimer);
                 this._watchErrors = 0;
                 const { latitude, longitude, accuracy } = pos.coords;
-                if (this._phone.tooRough(accuracy)) {
+                const rough = this._phone.tooRough(accuracy);
+                if (rough && window.AndroidGeo?.hasPrecise?.() === false) {
                     this._setStatus('This app is allowed only an approximate location, which can be kilometers off.');
                     this._showLocationButton('Allow precise location');
                     return;
                 }
                 if (this.btnEl) this.btnEl.classList.add('hidden');
+                if (rough) {
+                    this._setStatus(`The position is known only to ±${(accuracy / 1000).toFixed(1)} km. Is GPS turned on, and the precise location allowed?`);
+                    return;
+                }
                 // Drop one-off GPS outliers (the ~200 m spikes) before they reach
                 // the marker or get stamped onto packets; a rejected fix returns a
                 // dead-reckoned point (or null to hold) instead of the raw spike.
                 const fix = this._gpsAccept(latitude, longitude, accuracy, pos.timestamp || Date.now());
+                // Suddenly known only roughly: a computer is no longer near the WiFi networks it was found by.
+                if (this._gpsReject && accuracy > GPS_MAX_ACC) this._phone.lost(true);
                 if (!fix) return;
                 // Estimates don't make the position any newer. (The app says when
                 // a position was measured; a browser reports it when it changes.)
@@ -686,7 +693,7 @@ export class Signal3DMap {
                 // The browser itself goes on watching after most errors — end
                 // that, or a re-tap would start a second concurrent watch.
                 this._stopWatching();
-                this._phone.lost();
+                this._phone.lost(true);
                 // Unless it was the permission, it may work again later: location
                 // switched on, the network back (which a browser asks for the
                 // position again only when it sees other WiFi networks).

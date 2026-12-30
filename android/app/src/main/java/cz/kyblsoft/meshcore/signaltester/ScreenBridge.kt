@@ -58,7 +58,9 @@ class ScreenBridge(private val activity: MainActivity) {
     /** Reflect the web app's connection status in the foreground notification. */
     @JavascriptInterface
     fun setStatus(text: String) {
-        MeshcoreService.updateStatus(activity.applicationContext, text)
+        // On the main thread like stopCapture: the notification must not come
+        // back after the service has been told to stop.
+        main.post { MeshcoreService.updateStatus(activity.applicationContext, text) }
     }
 
     /** Stop the foreground service (and drop its ongoing notification). The web

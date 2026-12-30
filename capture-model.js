@@ -18,7 +18,7 @@
 // The store is injectable (constructor option) so the model is unit-testable in
 // Node without IndexedDB — see test/capture-model.test.js.
 
-import { PacketStore } from './packet-store.js?v=27';
+import { PacketStore } from './packet-store.js?v=28';
 
 export class CaptureModel {
     #recent = new Map();     // hash → packet aggregate (the RAM window)
@@ -28,6 +28,7 @@ export class CaptureModel {
     #hashBuf = [];           // pending per-hash payload records
     #flushTimer = null;
     #flushMs;
+    #writing = Promise.resolve();   // settles when no write is running any more
     #opened = false;         // disk store opened OK
     #lost  = false;          // …but the browser has closed it; it is being reopened
     #dead  = false;          // disk store failed to open — RAM-only session
@@ -130,11 +131,28 @@ export class CaptureModel {
         }, this.#flushMs);
     }
 
-    // Hand every buffered record to the store, starting all the IndexedDB
-    // transactions synchronously (no await between them).
-    async #writeBuffers() {
-        const { hashes, obs, sent, epoch } = this.#takeBuffers();
-        if (!hashes.length && !obs.length && !sent.length) return;
+    // Runs fn once no write is running any more, and before the next one.
+    #inTurn(fn) {
+        const run = this.#writing.then(fn);
+        this.#writing = run.catch(() => {});
+        return run;
+    }
+
+    // Write everything buffered.
+    #writeBuffers() {
+        return this.#inTurn(async () => {
+            // After a failure little by little: a lot may be waiting, and all of
+            // it would most likely fail again, every few seconds.
+            const max = this.#failing ? CaptureModel.#CAUTIOUS : Infinity;
+            while (this.ready && this.#waiting && await this.#write(max));
+            if (this.#waiting) this.#scheduleFlush();
+        });
+    }
+
+    // Write the first `max` records of each buffer. True if that has worked.
+    static #CAUTIOUS = 500;
+    async #write(max) {
+        const { hashes, obs, sent, epoch } = this.#takeBuffers(max);
         const totals = this.totalsProvider?.();
         const [hashesOk, obsWritten, sentOk] = await Promise.all([
             !hashes.length || this.#store.putHashesMerge(hashes),   // before obs: readers join obs → hashes
@@ -147,15 +165,15 @@ export class CaptureModel {
             obs:    Array.isArray(obsWritten) && !obsWritten.length ? obs : [],
             sent:   sentOk === false ? sent : [],
         };
-        this.#failing = this.#putBack(failed, epoch);
+        this.#failing = this.#putBack(failed, epoch) || this.#lost;
+        return !this.#failing;
     }
 
-    #takeBuffers() {
+    #takeBuffers(max = Infinity) {
         if (this.#flushTimer) { clearTimeout(this.#flushTimer); this.#flushTimer = null; }
-        const batch = { hashes: this.#hashBuf, obs: this.#obsBuf, sent: this.#sentBuf, epoch: this.#epoch };
         if (this.#waiting) this.#dataVer++;
-        this.#hashBuf = []; this.#obsBuf = []; this.#sentBuf = [];
-        return batch;
+        return { hashes: this.#hashBuf.splice(0, max), obs: this.#obsBuf.splice(0, max), sent: this.#sentBuf.splice(0, max),
+            epoch: this.#epoch };
     }
 
     // What couldn't be written (disk full, storage quota) goes back into its
@@ -179,16 +197,23 @@ export class CaptureModel {
     // throttling), and an OS kill of the backgrounded WebView lost them. Should
     // it fail, it is left to the next flush, if the page lives to see it.
     persistNow() {
-        if (!this.ready) return;
+        if (!this.ready || !this.#waiting) return;
         const { epoch, ...batch } = this.#takeBuffers();
-        this.#store.putNow({ ...batch, totals: this.totalsProvider?.() })
+        const done = this.#store.putNow({ ...batch, totals: this.totalsProvider?.() })
             .then(ok => { if (!ok) this.#putBack(batch, epoch); });
+        this.#writing = Promise.all([this.#writing, done]);
     }
 
     // Flush buffered writes to disk immediately (so a following query sees the
     // newest packets). Used before export and before each live wide-view refresh.
     async flush() {
         if (this.ready) await this.#writeBuffers();
+    }
+
+    // Copies of the records that are still only in memory (while no write is
+    // running). After a flush() these are the ones that can't be written.
+    unwritten() {
+        return this.#inTurn(() => ({ hashes: [...this.#hashBuf], obs: [...this.#obsBuf], sent: [...this.#sentBuf] }));
     }
 
     // The disk store came back empty (onBack): have what memory still holds

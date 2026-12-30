@@ -323,7 +323,7 @@ export class PacketStore {
             await this._txComplete(tx);
             return true;
         } catch (e) {
-            this._onWriteError(e);
+            this._onWriteError(e, storeName);
             return false;
         }
     }
@@ -903,17 +903,18 @@ export class PacketStore {
         } catch (e) { console.warn('PacketStore: clearAll failed:', e); }
     }
 
-    _onWriteError(e) {
+    _onWriteError(e, storeName) {
         this.lastError = e;
         // QuotaExceededError is the expected long-run failure mode. We surface it
         // but don't throw — the app keeps running on its RAM window; the host can
-        // decide to prune oldest. Other errors are logged for diagnosis.
+        // decide to prune oldest, but only to make room for packets, not for the
+        // counters and contacts in 'kv'. Other errors are logged for diagnosis.
         if (e && e.name === 'QuotaExceededError') {
             if (!this._quotaWarned) {
                 console.warn('PacketStore: storage quota exceeded; oldest history may not persist.');
                 this._quotaWarned = true;
             }
-            this.onQuotaExceeded?.();
+            if (storeName !== 'kv') this.onQuotaExceeded?.();
         } else {
             console.warn('PacketStore: write failed:', e);
         }
