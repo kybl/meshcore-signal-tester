@@ -786,24 +786,22 @@ export class PacketStore {
 
     /** Iterate every hash record ascending by firstSeen, optionally only
      *  those first seen at/after `fromTime`. cb may return false to stop.
-     *  Used by the table's message-filter index (one pass over all rows). */
+     *  Rejects when that fails, or an export would lack them unnoticed. */
     async eachHash(fromTime, cb) {
         if (!this.db) return;
-        try {
-            await new Promise((resolve, reject) => {
-                const tx = this.db.transaction('hashes', 'readonly');
-                const idx = tx.objectStore('hashes').index('firstSeen');
-                const range = Number.isFinite(fromTime) ? IDBKeyRange.lowerBound(fromTime) : null;
-                const req = idx.openCursor(range);
-                req.onsuccess = () => {
-                    const cur = req.result;
-                    if (!cur) { resolve(); return; }
-                    if (cb(cur.value) === false) { resolve(); return; }
-                    cur.continue();
-                };
-                req.onerror = () => reject(req.error);
-            });
-        } catch (_) {}
+        await new Promise((resolve, reject) => {
+            const tx = this.db.transaction('hashes', 'readonly');
+            const idx = tx.objectStore('hashes').index('firstSeen');
+            const range = Number.isFinite(fromTime) ? IDBKeyRange.lowerBound(fromTime) : null;
+            const req = idx.openCursor(range);
+            req.onsuccess = () => {
+                const cur = req.result;
+                if (!cur) { resolve(); return; }
+                if (cb(cur.value) === false) { resolve(); return; }
+                cur.continue();
+            };
+            req.onerror = () => reject(req.error);
+        });
     }
 
     /** Batched getHash (one readonly transaction), records in input order.

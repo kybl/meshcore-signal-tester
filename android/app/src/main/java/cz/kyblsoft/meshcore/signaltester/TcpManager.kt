@@ -27,25 +27,44 @@ class TcpManager(private val js: JsApi) {
     @Volatile private var output: OutputStream? = null
     @Volatile private var closing = false
 
+    // The socket of an attempt that is still under way. It is given up when the
+    // next one begins (the user has canceled a slow one and tries again): if it
+    // got through late, it would take the place of the new connection, and most
+    // likely end it, too, as the radio serves one client at a time.
+    private var connecting: Socket? = null
+
     fun open(reqId: String, host: String, port: Int) {
         closeInternal()          // tear down any previous connection
         closing = false
+        val s = Socket()
+        synchronized(this) { connecting = s }
         val t = Thread {
-            val s = Socket()
             try {
                 s.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
                 s.tcpNoDelay = true
                 // Let the OS probe an idle link, so a radio that vanished
                 // without closing TCP (power loss, out of range) is noticed at
-                // all; the page also watches for silence (see _wifiWatchdog).
+                // all; the page also watches for silence (see _watchSilence).
                 s.keepAlive = true
             } catch (e: Exception) {
                 try { s.close() } catch (_: Exception) {}
                 js.resolve(reqId, false, errJson(BridgeError.NETWORK, "Couldn't reach $host:$port — ${e.message}"))
                 return@Thread
             }
-            socket = s
-            output = try { s.getOutputStream() } catch (_: Exception) { null }
+            val wanted = synchronized(this) {
+                (connecting === s).also {
+                    if (it) {
+                        connecting = null
+                        socket = s
+                        output = try { s.getOutputStream() } catch (_: Exception) { null }
+                    }
+                }
+            }
+            if (!wanted) {   // given up at the last moment
+                try { s.close() } catch (_: Exception) {}
+                js.resolve(reqId, false, errJson(BridgeError.NETWORK, "Canceled"))
+                return@Thread
+            }
             js.resolve(reqId, true, null)
 
             // Read loop: forward every chunk to the web side as base64.
@@ -64,8 +83,9 @@ class TcpManager(private val js: JsApi) {
             // reconnect may have already installed a new socket (and reset
             // `closing`); the old reader must not close the new socket or fire a
             // phantom wifiClosed for a connection that is actually live.
-            val userInitiated = closing || socket !== s
-            if (socket === s) closeInternal()
+            val userInitiated = synchronized(this) {
+                (closing || socket !== s).also { if (socket === s) closeInternal() }
+            }
             // Only signal an unexpected drop; a user-initiated close already tore
             // the web transport down.
             if (!userInitiated) js.wifiClosed()
@@ -96,8 +116,10 @@ class TcpManager(private val js: JsApi) {
         ioExecutor.execute { closeInternal() }
     }
 
-    private fun closeInternal() {
+    @Synchronized private fun closeInternal() {
         closing = true
+        try { connecting?.close() } catch (_: Exception) {}
+        connecting = null
         try { socket?.close() } catch (_: Exception) {}
         socket = null
         output = null

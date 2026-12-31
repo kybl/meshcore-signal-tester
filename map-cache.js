@@ -247,6 +247,7 @@ export class MapCache {
         this.#base = null;
         this.#detail = null;
         this.#key = null;
+        this.#sentVer = -1;
     }
 
     clear() {

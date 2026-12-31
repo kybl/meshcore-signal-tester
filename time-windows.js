@@ -47,12 +47,17 @@ export class TimeWindows {
     now() { return this.#frozenAt ?? Date.now(); }
 
     // Display-window cutoff. 0 (falsy) = unbounded — callers use `if (cutoff)`.
+    // "All" means as far back as Auto-remove keeps: what is older has been
+    // deleted from the disk, so it must leave all the views as well. Nothing
+    // younger, though: that goes by the wall clock, and the chart clock may be
+    // ahead of it (frozen at a packet from when the device's clock was wrong).
     // Measured from the chart clock (now()), not the wall clock: while frozen
     // (paused, or a resumed/imported session) the axis ends at frozenAt, so a
     // wall-clock cutoff purged exactly the data the axis shows — reopening a
     // session the next day with Display = 1 h gave an empty chart and tables.
     displayCutoff() {
-        return isFinite(this.#displayMs) ? this.now() - this.#displayMs : 0;
+        if (isFinite(this.#displayMs)) return this.now() - this.#displayMs;
+        return isFinite(this.#retentionMs) ? Math.min(this.now(), Date.now()) - this.#retentionMs : 0;
     }
 
     // The Display ≤ Auto-remove invariant: is a Display span of `ms` allowed

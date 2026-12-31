@@ -44,7 +44,12 @@ a full storage costs no more packets than necessary and an export then contains
 those that couldn't be saved, two tabs never share a capture, packets get no
 outdated position of the phone or computer, a USB radio plugged in again waits
 for Android's permission, a repeater writes its packet log only while the app
-reads it, and a device that falls silent counts as disconnected.
+reads it, old firmware gets its commands one at a time, no packet counts twice, a
+device that falls silent counts as disconnected (unless it is a repeater with
+power saving on), with Auto-remove everything old leaves all the views and doesn't
+come back, a capture just loaded isn't deleted by it, a stopped capture stays as it
+is, outgoing points stay as long as the Display window says, and map tiles that
+couldn't be loaded are asked for again.
 
 `ble-check.mjs` puts a fake companion radio behind Chromium's Web Bluetooth (the
 DevTools domain `BluetoothEmulation`) and watches what the app sends it: that
@@ -59,8 +64,9 @@ disconnected. Some scenarios run the Android app's page:
 `native-bridge.js`, with a stand-in for the native code behind it. They check
 that a capture goes on with the screen off (packets are saved, nothing is
 drawn), that a page replacing one that has died gets the radio back, that a
-radio that was lost isn't reconnected while the user chooses another one, and
-that the app isn't let go while packets wait for space on a full storage. The script
+radio that was lost isn't reconnected while the user chooses another one, that
+Bluetooth and WiFi don't connect at once, and that the app isn't let go while
+packets wait for space on a full storage. The script
 imitates two habits of Chrome the emulation lacks: frames go to the object that
 made the subscription, and a write is refused while another one is under way.
 Pass part of a scenario's name to run only that one; `APP_ROOT=<dir>` runs it on

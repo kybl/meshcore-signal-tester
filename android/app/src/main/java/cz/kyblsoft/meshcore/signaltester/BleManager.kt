@@ -122,6 +122,7 @@ class BleManager(private val context: Context, private val js: JsApi) {
         }
         registerAdapterReceiver()
         main.post {
+            if (connectReqId != reqId) return@post   // canceled meanwhile: nobody would end this link
             try {
                 gatt = dev.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
             } catch (e: Exception) {

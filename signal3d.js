@@ -7,8 +7,8 @@
 
 import * as THREE from 'three';
 import { MapControls } from './vendor/controls/MapControls.js?v=1';
-import { colsOverlap } from './column-key.js?v=2';
-import { formatWhen } from './time-windows.js?v=4';
+import { colsOverlap } from './column-key.js?v=3';
+import { formatWhen } from './time-windows.js?v=5';
 import { lonLatToTile, tileToLatLon } from './geo.js?v=1';
 import { PhonePosition, MAX_ERROR_M } from './phone-position.js?v=2';
 
@@ -237,7 +237,7 @@ export class Signal3DMap {
         // already spatially gridded, so no further clustering is applied).
         this._histPoints      = null;
         this._histOutgoingPts = null;    // disk-loaded outgoing-SNR points (null = use live _outgoingPts)
-        this._histSentAt      = 0;       // time the sent layer reflects; newer live sent points are the tail
+        this._histSentKeys    = new Set();   // what is in it (see _sentPts)
         this._dotsDirty       = false;   // a live packet changed _rxPoints; rebuild is coalesced in the frame loop
         this._lastDotsBuild   = 0;
         this._viewChangeTimer = null;
@@ -1073,8 +1073,7 @@ export class Signal3DMap {
         // wide/"All" mode that is the disk layer, and _rxPoints may be empty
         // (imported/restored data older than the RAM window) — the panel then
         // wrongly never appeared for a clicked dot.
-        const pts = (this._histPoints ?? this._rxPoints).filter(p => colsOverlap(p.col, col))
-            .concat((this._histOutgoingPts ?? this._outgoingPts).filter(p => colsOverlap(p.col, col)));
+        const pts = (this._histPoints ?? this._rxPoints).concat(this._sentPts()).filter(p => colsOverlap(p.col, col));
         if (!pts.length) { this.infoEl.classList.add('hidden'); return; }
         const isPseudo = col === 'direct' || col === 'unknown';
         const dotStyle = isPseudo
@@ -1405,8 +1404,7 @@ export class Signal3DMap {
         if (opts.lat == null || opts.lon == null || opts.snr == null) return;
         this._outgoingPts.push({ ...opts });
         if (this.emptyEl) this.emptyEl.classList.add('hidden');
-        // Rendered immediately: live mode draws _outgoingPts directly; in hist
-        // mode the render adds points newer than the disk layer as a tail.
+        // Rendered immediately, see _sentPts.
         this._dotsDirty = true;
     }
 
@@ -1437,9 +1435,17 @@ export class Signal3DMap {
     // setHistoricalPoints for incoming). Pass null to use the live _outgoingPts.
     // Each point: { lat, lon, snr, col, time, rawId }.
     setHistoricalSentPoints(arr) {
-        this._histOutgoingPts = (arr && arr.length) ? arr : (arr ? [] : null);
-        this._histSentAt = Date.now();   // live sent points after this are the tail
+        this._histOutgoingPts = arr ?? null;
+        this._histSentKeys = new Set(arr?.map(p => p.rawId + '|' + p.time));
         this._dotsDirty = true;
+    }
+
+    // All outgoing points: the layer from disk and the live ones that aren't in
+    // it. (Their time doesn't tell: a point may still have been waiting to be
+    // saved when the layer was read.)
+    _sentPts() {
+        if (!this._histOutgoingPts) return this._outgoingPts;
+        return this._histOutgoingPts.concat(this._outgoingPts.filter(p => !this._histSentKeys.has(p.rawId + '|' + p.time)));
     }
 
     // Fire onViewChange (debounced) so the host can re-query a finer disk grid
@@ -1578,18 +1584,17 @@ export class Signal3DMap {
         const shown = p => colsOverlap(p.col, col);
         const rx = this._histPoints != null ? this._histPoints : this._rxPoints;
         if (rx.some(shown)) return true;
-        const sent = this._histOutgoingPts != null
-            ? this._histOutgoingPts.concat(this._outgoingPts)
-            : this._outgoingPts;
-        return sent.some(shown);
+        return this._sentPts().some(shown);
     }
 
-    purgeOlderThan(cutoff) {
+    // Drop the live points older than `cutoff`, the outgoing ones older than
+    // `sentCutoff`.
+    purgeOlderThan(cutoff, sentCutoff = cutoff) {
         if (!Number.isFinite(cutoff)) return;
         const before     = this._rxPoints.length;
         const sentBefore = this._outgoingPts.length;
         this._rxPoints   = this._rxPoints.filter(p => p.time >= cutoff);
-        this._outgoingPts = this._outgoingPts.filter(p => p.time >= cutoff);
+        this._outgoingPts = this._outgoingPts.filter(p => p.time >= sentCutoff);
         if (this._rxPoints.length === before && this._outgoingPts.length === sentBefore) return;
         // Only drop the selection if the selected repeater is no longer rendered
         // at all (see _isColShown). Checking just _rxPoints wrongly deselected a
@@ -1636,34 +1641,47 @@ export class Signal3DMap {
             return tex;
         }
 
-        const tasks = [];
-        for (let dx = 0; dx < nx; dx++) {
-            for (let dy = 0; dy < ny; dy++) {
-                tasks.push(new Promise(res => {
-                    const img = new Image();
-                    img.crossOrigin = 'anonymous';
-                    img.onload  = () => { ctx.drawImage(img, dx * TILE_PX, dy * TILE_PX); res(); };
-                    img.onerror = () => res();
-                    img.src = src.url(zoom, x0 + dx, y0 + dy);
-                }));
-            }
-        }
-        await Promise.all(tasks);
-
-        if (withAttrib) {
+        let missing = [];
+        for (let dx = 0; dx < nx; dx++) for (let dy = 0; dy < ny; dy++) missing.push([dx, dy]);
+        const load = async () => {
+            missing = (await Promise.all(missing.map(([dx, dy]) => new Promise(res => {
+                const img = new Image();
+                img.crossOrigin = 'anonymous';
+                img.onload  = () => { ctx.drawImage(img, dx * TILE_PX, dy * TILE_PX); res(null); };
+                img.onerror = () => res([dx, dy]);
+                img.src = src.url(zoom, x0 + dx, y0 + dy);
+            })))).filter(Boolean);
+            if (!withAttrib) return;
             ctx.font = '11px system-ui, sans-serif';
             const tw = ctx.measureText(src.attrib).width;
             ctx.fillStyle = 'rgba(255,255,255,0.75)';
             ctx.fillRect(canvas.width - tw - 10, canvas.height - 17, tw + 8, 15);
             ctx.fillStyle = '#333';
             ctx.fillText(src.attrib, canvas.width - tw - 6, canvas.height - 6);
-        }
+        };
+        await load();
 
         const texture = new THREE.CanvasTexture(canvas);
         texture.colorSpace  = THREE.SRGBColorSpace;
         texture.minFilter   = THREE.LinearFilter;
         texture.anisotropy  = this.renderer.capabilities.getMaxAnisotropy();
         texture.needsUpdate = true;
+
+        // Tiles that couldn't be had (no signal, say) are asked for again, at
+        // ever longer intervals up to an hour, as long as this map is in use.
+        let used = true;
+        texture.addEventListener('dispose', () => { used = false; });
+        const again = wait => {
+            if (missing.length && wait < 3600e3) setTimeout(async () => {
+                if (!used) return;
+                if (!this._isMapVisible()) { again(wait); return; }
+                const before = missing.length;
+                await load();
+                if (used && missing.length < before) texture.needsUpdate = true;
+                again(2 * wait);
+            }, wait);
+        };
+        again(15000);
         return texture;
     }
 
@@ -2275,10 +2293,7 @@ export class Signal3DMap {
         // us). Disk-loaded historical points when present, plus a live tail
         // (sent points are few, so they're drawn individually — no gridding).
         const sentCutoff = this._displayCutoff;
-        const sentSrc = this._histOutgoingPts
-            ? this._histOutgoingPts.concat(this._outgoingPts.filter(p => p.time > this._histSentAt))
-            : this._outgoingPts;
-        const sentAll = sentSrc.filter(p =>
+        const sentAll = this._sentPts().filter(p =>
             (!this._filterFn || this._filterFn(p.col)) &&
             (!sentCutoff || p.time >= sentCutoff)
         );

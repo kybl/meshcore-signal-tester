@@ -75,7 +75,7 @@ class Radio {
         this.dropsUnacked = false;  // ignores the other kind (Pico W)
         this.pin = 0;               // an ESP32 not paired yet: how long the user takes to enter the PIN (ms)
         this.linkUp = null;         // a promise the connection waits for
-        this.pickMs = 0;            // how long the user takes to pick it from the list; null: closes the list (Android app)
+        this.pickMs = 0;            // how long the user takes to pick it from the list; null (also meanwhile): closes the list (Android app)
         this.away = false;          // out of range: it can't be connected (Android app)
         Object.assign(this, opts);
         this.log = [];              // { t, op: 'subscribe' | 'unsubscribe' | 'write', data, ack }
@@ -260,7 +260,7 @@ async function androidApp({ page, radio }) {
     const js = (name, ...args) => page.evaluate(([name, args]) => window[name](...args), [name, args]).catch(() => {});
     const done = (id, data = null) => js('__mcBleResolve', id, true, data && JSON.stringify(data));
     const fail = (id, name, message) => js('__mcBleResolve', id, false, JSON.stringify({ name, message }));
-    let link = null, listening = false, queue = Promise.resolve();
+    let link = null, listening = false, tcp = false, queue = Promise.resolve();
     const send = async frame => { if (listening) await js('__mcBleNotify', radio.address, NUS, TX, Buffer.from(frame).toString('base64')); };
     // One operation at a time. When the link ends, the one under way fails, and
     // so do those still waiting.
@@ -275,8 +275,8 @@ async function androidApp({ page, radio }) {
     const drop = async () => { await page.evaluate(() => { window.__linked = false; }); await end(); };
     const native = {
         async requestDevice(id) {
+            await sleep(radio.pickMs ?? 0);
             if (radio.pickMs == null) return fail(id, 'NotFoundError', 'cancelled');
-            await sleep(radio.pickMs);
             await done(id, { id: radio.address, name: radio.name });
         },
         getDevices: id => done(id, [{ id: radio.address, name: radio.name }]),
@@ -305,6 +305,15 @@ async function androidApp({ page, radio }) {
                 if (ack) await on.over;
             } else if (ack || !radio.dropsUnacked) radio.answer(data, send);
         }),
+        // The same radio on WiFi, behind TcpManager.kt
+        tcpOpen: async id => { tcp = true; await page.evaluate(() => { window.__capturing = true; }); await done(id); },
+        tcpWrite: async (id, b64) => {
+            await done(id);
+            for (const f of radio.replies(Buffer.from(b64, 'base64').subarray(3))) {
+                if (tcp) await js('__mcWifiData', Buffer.from([0x3e, f.length & 255, f.length >> 8, ...f]).toString('base64'));
+            }
+        },
+        tcpClose: () => { tcp = false; },
     };
     await page.exposeFunction('__native', (name, ...args) => native[name]?.(...args));
     await page.addInitScript(names => {
@@ -313,6 +322,7 @@ async function androidApp({ page, radio }) {
             if (name === 'disconnect') window.__linked = false;
             window.__native(name, ...args);
         };
+        window.AndroidWifi = { open: id => window.__native('tcpOpen', id), write: (id, b64) => window.__native('tcpWrite', id, b64), close: () => window.__native('tcpClose') };
         // The service that keeps the app alive in the background, with its
         // notification, and whether the app is on the screen.
         window.__onScreen ??= true;
@@ -320,6 +330,7 @@ async function androidApp({ page, radio }) {
     }, Object.keys(native));
     return {
         send,
+        wifi: () => tcp,
         // While a capture runs, the WebView doesn't learn that the screen is
         // off: only the page is told (PageFrame.kt).
         screen: on => page.evaluate(on => { window.__onScreen = on; window.__mcPageShown?.(on); }, on),
@@ -352,6 +363,7 @@ async function world(radio, fn, { source = null, nearby = [], android = false } 
             page, radio, dialogs, errors,
             offered: air.offered,
             drop: air.drop,
+            wifi: air.wifi,
             screen: air.screen,
             async open(query = '') {
                 await page.goto(base + query, { waitUntil: 'load' });
@@ -875,6 +887,56 @@ const scenarios = {
         }, { android: true });
     },
 
+    async 'the Android app: two ways to connect at once'(check) {
+        await world(new Radio({ pickMs: 1000 }), async w => {
+            const form = () => w.page.isVisible('#wifiModal');
+            // Both buttons can be tapped just before the list of devices opens.
+            const both = async () => { await w.pick(); await w.page.click('#connectWifiBtn', { timeout: 3000 }); return form(); };
+            const ends = async () => {
+                const off = await w.disconnect();
+                await sleep(300);
+                return off && !w.wifi() && await w.page.evaluate(() => !window.__linked && !window.__capturing);
+            };
+            let asked = await both(), ok = await w.connected(), open = await form();
+            check('the device picked from the list is connected and the WiFi form closes', asked && ok && !open, `${asked}, ${await w.status()}, form ${open}`);
+            await w.page.click('#wifiModalCancel', { timeout: 300 }).catch(() => {});
+            check('…and Disconnect ends it', await ends(), await w.status());
+            for (const then of ['the device picked meanwhile', 'the list closed meanwhile']) {
+                w.radio.pickMs = 4000;
+                const before = w.radio.count('subscribe');
+                asked = await both();
+                await w.page.fill('#wifiHostInput', '192.168.1.5');
+                await w.page.click('#wifiModalConnect', { timeout: 3000 });
+                ok = await w.connected(3000);
+                if (then.startsWith('the list')) w.radio.pickMs = null;
+                await sleep(4000);
+                const still = await w.status(), more = w.radio.count('subscribe') - before;
+                check(`over WiFi: ${then} doesn't disturb the connection`, asked && ok && still === 'Connected (companion)' && w.wifi() && !more && !await w.alarm(),
+                    `${asked}, ${ok}, ${still}, WiFi ${w.wifi()}, ${more}× Bluetooth`);
+                check('…and Disconnect ends it', await ends(), `${await w.status()}, WiFi ${w.wifi()}`);
+            }
+            check('no errors', !w.errors.length && !w.dialogs.length, [...w.errors, ...w.dialogs].join(' | '));
+        }, { android: true });
+    },
+
+    async 'the Android app: another way to connect just as a reconnect begins'(check) {
+        await world(new Radio(), async w => {
+            await w.page.evaluate(() => { window.__mcApp._autoReconnect = true; });
+            await w.connect(); await w.settled();
+            await w.page.evaluate(() => {
+                const was = navigator.bluetooth.getDevices;
+                navigator.bluetooth.getDevices = async () => { await new Promise(r => setTimeout(r, 1500)); return was.call(navigator.bluetooth); };
+            });
+            await w.drop();
+            const lost = await w.says('Reconnecting…');
+            await sleep(1000);
+            await w.page.click('#connectWifiBtn', { timeout: 3000 }); await sleep(3000);
+            check('the radio lost isn\'t connected behind the user\'s back', lost && await w.status() === 'Disconnected' && w.radio.count('subscribe') === 1
+                && await w.page.isVisible('#wifiModal'), `${lost}, ${await w.status()}, connected ${w.radio.count('subscribe')}×`);
+            check('no errors', !w.errors.length && !w.dialogs.length, [...w.errors, ...w.dialogs].join(' | '));
+        }, { android: true });
+    },
+
     async 'restarting an nRF52'(check) {
         await world(new Radio(), async w => {
             await restarted(w, check);
@@ -913,6 +975,7 @@ const scenarios = {
             await w.says('Restarting device…');
             await sleep(2000);
             await w.page.click('#connectWifiBtn', { timeout: 3000 });
+            await w.page.click('#wifiModalCancel', { timeout: 3000 });
             check('another way to connect tried in vain: the page doesn\'t go on saying that it restarts', await w.status() === 'Disconnected', await w.status());
             w.radio.pickMs = null;
             await w.pick();

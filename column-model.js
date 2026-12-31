@@ -16,7 +16,7 @@
 // driven by the onRename/onSplit hooks. Unit-tested with stub hooks in
 // test/column-model.test.js.
 
-import * as ColumnKey from './column-key.js?v=2';
+import * as ColumnKey from './column-key.js?v=3';
 
 // Colour ranges for the per-column swatch (see color() below).
 const REP_S_MIN = 55, REP_S_MAX = 92;   // saturation range (%) — stays vivid

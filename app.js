@@ -1,21 +1,21 @@
 // MeshCore Signal Tester Application
 import { MeshCoreDecoder, Utils } from './vendor/meshcore-decoder.js?v=6';
-import { Signal3DMap } from './signal3d.js?v=170';
-import { CaptureModel } from './capture-model.js?v=11';
-import { PacketStore } from './packet-store.js?v=28';
-import { TableCache } from './table-cache.js?v=6';
-import { ChartCache } from './chart-cache.js?v=2';
-import { MapCache } from './map-cache.js?v=5';
-import { TimeWindows, formatWhen, formatWhenMs } from './time-windows.js?v=4';
-import { ContactsDirectory } from './contacts-directory.js?v=2';
+import { Signal3DMap } from './signal3d.js?v=171';
+import { CaptureModel } from './capture-model.js?v=12';
+import { PacketStore } from './packet-store.js?v=29';
+import { TableCache } from './table-cache.js?v=7';
+import { ChartCache } from './chart-cache.js?v=3';
+import { MapCache } from './map-cache.js?v=6';
+import { TimeWindows, formatWhen, formatWhenMs } from './time-windows.js?v=5';
+import { ContactsDirectory } from './contacts-directory.js?v=3';
 import { SelectionModel } from './selection-model.js?v=1';
-import { ColumnModel } from './column-model.js?v=3';
+import { ColumnModel } from './column-model.js?v=4';
 import { ConnectionState, ReconnectController } from './connection-state.js?v=7';
 import { DevicePosition, GPS_COMMAND, gpsReplyText, gpsNote, isGpsStale } from './device-position.js?v=3';
 import { matchRadioPreset, formatRadioConfig, parseApiPresets, setActivePresets, PRESETS_CONFIG_URL } from './radio-presets.js?v=3';
 import { buildCsv, parseCsv } from './csv.js?v=8';
 import { Store } from './storage.js?v=1';
-import * as ColumnKey from './column-key.js?v=2';
+import * as ColumnKey from './column-key.js?v=3';
 import { extractFrames } from './frame.js?v=2';
 import * as ChartZoom from './chart-zoom.js?v=1';
 
@@ -141,6 +141,8 @@ class MeshCoreApp {
         this._neighborPollTimer = null;
         this._logPollTimer = null;
         this._pendingRaw = [];             // decoded RAW dumps awaiting their summary line (logging build)
+        this._logRead = [];                // lines read that may still be in the repeater's packet log,
+        this._logAt = 0;                   // and how many of them have come again (see _isReadAgain)
         this._showDeviceMarker = false;    // is the 3D-map device marker enabled
         // Where packets get their map position from: 'phone' = this device's
         // own GPS (needs the location permission), 'device' = the position the
@@ -279,7 +281,8 @@ class MeshCoreApp {
             zoomWindow:      () => this._chartZoom,
             seedColumn:      rawId => this.columns.resolve(rawId),
             onDerived:       () => this._scheduleChartRender(),
-            afterBaseBuild:  () => this._restoreRepStatsFromBase(),
+            // (The map may have taken its labels before the columns were seeded.)
+            afterBaseBuild:  () => { this._restoreRepStatsFromBase(); this.mapCache.schedulePush(); },
         });
         // The 3D map's spatial cell cache (base + detail layers, live upserts,
         // the density-driven LOD refresh) lives in MapCache.
@@ -320,6 +323,7 @@ class MeshCoreApp {
         if (!btn) return;
         const connected = !!this.device;
         btn.disabled = !connected;
+        const before = this.windows.displayCutoff();
         if (this._collecting) {
             btn.textContent = '⏹ Stop';
             btn.classList.add('collecting');
@@ -330,8 +334,23 @@ class MeshCoreApp {
             // Not collecting → freeze the chart at the last point (so it sits at
             // the right edge with breathing room), not at the wall clock, which
             // could leave a gap if the last packet arrived a while ago.
-            if (!this.windows.frozenAt) this.windows.frozenAt = (this._lastDataTime || Date.now()) + 1000;
+            if (!this.windows.frozenAt) {
+                this.windows.frozenAt = (this._lastDataTime || Date.now()) + 1000;
+                // A zoom that has moved on with the time goes back there, too, and
+                // so does one that would show nothing.
+                const z = this._chartZoom, late = z && (this._chartFollowLive || z.tMin >= this.windows.frozenAt) ? z.tMax - this.windows.frozenAt : 0;
+                if (late > 0) {
+                    this._chartZoom = { tMin: z.tMin - late, tMax: z.tMax - late };
+                    this._scheduleChartRender();
+                    this._scheduleChartCacheRefresh();
+                }
+            }
         }
+        // The window may begin earlier now than a moment ago: at Stop after a long
+        // silence, at Resume if it had stopped at a packet from the future. The
+        // views have let go of what lies in between, so read it again.
+        const back = before - this.windows.displayCutoff();
+        if (back > 1000 && back > (Date.now() - before) / 20) this._refreshWideView(false, true);
         // While connected, the frame is green when collecting and yellow when
         // paused (Stopped). When disconnected, leave the frame colour alone —
         // updateStatus() owns it then.
@@ -408,8 +427,8 @@ class MeshCoreApp {
         const today = new Date().toDateString();
         let changed = today !== this._shownDay;
         this._shownDay = today;
-        if (isFinite(this.windows.displayMs)) {
-            const cutoff = this.windows.displayCutoff();
+        const cutoff = this.windows.displayCutoff();
+        if (cutoff) {
             this.signalMap?.setDisplayCutoff?.(cutoff);
             // Re-render the tables only when the moving cutoff actually
             // drops something — rebuilding them every 2 s cleared any text
@@ -665,9 +684,14 @@ class MeshCoreApp {
             if (ttlSelect.selectedIndex < 0) { ttlSelect.value = dflt; Store.set('ttl', dflt); }
             this.windows.retentionMs = TimeWindows.msFromSelect(ttlSelect.value);
             ttlSelect.addEventListener('change', () => {
+                const before = this.windows.retentionMs;
                 this.windows.retentionMs = TimeWindows.msFromSelect(ttlSelect.value);
                 Store.set('ttl', ttlSelect.value);
                 this._updateHideSelectOptions();
+                this.signalMap?.setDisplayCutoff?.(this.windows.displayCutoff());
+                // Longer, and the views reach back as far as that: they have
+                // let go of what was about to be deleted.
+                if (this.windows.retentionMs > before && !isFinite(this.windows.displayMs)) this._refreshWideView(true, true);
             });
         }
         if (hideSelect) {
@@ -1504,6 +1528,20 @@ class MeshCoreApp {
         this._resetConnectBtn();   // nothing is "Reconnecting…" any more
     }
 
+    // Wait for what a connection needs before it can begin; that is mostly the
+    // user, who is to pick a device from a list. Returns null if there is no use
+    // for it any more: another connection is under way (the other buttons can
+    // still be tapped just before the list opens), or the automatic reconnect
+    // that it was for has been canceled.
+    async _beforeConnect(answer, auto = false) {
+        let got = null, error = null;
+        try { got = await answer; } catch (e) { error = e; }
+        if (auto ? !this.reconnect.active : this.device || this.serialPort || this._serialOpenToken) return null;
+        if (error) throw error;
+        this._closeWifiModal();   // this is what the user has decided on now
+        return got;
+    }
+
     async connectBluetooth() {
         this._beginManualConnect();
         if (!navigator.bluetooth) {
@@ -1513,11 +1551,11 @@ class MeshCoreApp {
         try {
             this._beginConnectAttempt('ble');
             this.updateStatus('Scanning…', 'connecting');
-            const device = await navigator.bluetooth.requestDevice({
+            const device = await this._beforeConnect(navigator.bluetooth.requestDevice({
                 filters: BLE_FILTERS,
                 optionalServices: BLE_OPTIONAL_SERVICES,
-            });
-            await this.connectToDevice(device);
+            }));
+            if (device) await this.connectToDevice(device);
         } catch (error) {
             this._handleConnectError(error, !!this.device);
         }
@@ -1536,7 +1574,8 @@ class MeshCoreApp {
         if (navigator.bluetooth?.getDevices) {
             let device;
             try {
-                const devices = await navigator.bluetooth.getDevices();
+                const devices = await this._beforeConnect(navigator.bluetooth.getDevices(), opts.auto);
+                if (!devices) return;
                 device = devices.find(d => d.id === deviceId);
             } catch (e) {
                 console.warn('getDevices failed:', e);
@@ -1561,11 +1600,11 @@ class MeshCoreApp {
             this._beginConnectAttempt('ble');
             this.updateStatus('Scanning…', 'connecting');
             const filters = (name && name !== 'Unknown') ? [{ name }] : BLE_FILTERS;
-            const device = await navigator.bluetooth.requestDevice({
+            const device = await this._beforeConnect(navigator.bluetooth.requestDevice({
                 filters,
                 optionalServices: BLE_OPTIONAL_SERVICES,
-            });
-            await this.connectToDevice(device);
+            }));
+            if (device) await this.connectToDevice(device);
         } catch (error) {
             this._handleConnectError(error, !!this.device);
         }
@@ -1586,7 +1625,8 @@ class MeshCoreApp {
             let port = null;
             if (saved.usbVendorId != null || saved.usbProductId != null) {
                 try {
-                    const ports = await navigator.serial.getPorts();
+                    const ports = await this._beforeConnect(navigator.serial.getPorts(), opts.auto);
+                    if (!ports) return;
                     port = ports.find(p => {
                         let info = {};
                         try { info = p.getInfo?.() || {}; } catch (e) {}
@@ -1601,7 +1641,8 @@ class MeshCoreApp {
             // The picker needs a user gesture, so skip it in auto-reconnect.
             if (!port) {
                 if (opts.auto) { this._resetConnectBtn(); return this._askUsbAccess(saved); }
-                port = await navigator.serial.requestPort({ filters: [] });
+                port = await this._beforeConnect(navigator.serial.requestPort({ filters: [] }));
+                if (!port) return;
             }
             this._setUsbAccessNeeded(false);
 
@@ -1963,8 +2004,8 @@ class MeshCoreApp {
             this.updateStatus('Scanning…', 'connecting');
             // No filters — MeshCore companions appear behind many USB-serial
             // bridges (CP210x, CH340, native USB CDC), so we let the user pick.
-            const port = await navigator.serial.requestPort({ filters: [] });
-            await this.connectToSerialPort(port);
+            const port = await this._beforeConnect(navigator.serial.requestPort({ filters: [] }));
+            if (port) await this.connectToSerialPort(port);
         } catch (error) {
             this._handleConnectError(error, !!(this.serialPort || this.device));
         }
@@ -2153,6 +2194,8 @@ class MeshCoreApp {
         this._serialReadBuffer = new Uint8Array(0);
         this._serialTextBuffer = '';
         this._sawRepeaterReply = false;
+        this._logRead = [];
+        this._logAt = 0;
         await this._serialWriteText('\r\n');
         await new Promise(r => setTimeout(r, 150));
         await this._serialWriteText('ver\r\n');
@@ -2170,7 +2213,8 @@ class MeshCoreApp {
                 + 'Note: connecting a companion radio over USB usually requires a special USB firmware build. '
                 + 'Some companion devices do have this firmware, so if yours does, it should work here. '
                 + 'Standard companion radios connect via Bluetooth. '
-                + 'USB is also supported for MeshCore repeaters.');
+                + 'USB is also supported for MeshCore repeaters. If yours has power saving on, it may be asleep: '
+                + 'restart it and connect within two minutes.');
             this.onDisconnected();
         }
     }
@@ -2192,6 +2236,10 @@ class MeshCoreApp {
     // Looks are counted rather than time measured, because a page that is held
     // up doesn't ask either: by a dialog, or in a hidden browser tab, where
     // timers run once a minute.
+    //
+    // An ESP32 repeater with power saving on sleeps between the packets and
+    // answers nothing then, for as long as the mesh is quiet. So a repeater is
+    // only given up when we know that its power saving is off.
     _watchSilence() {
         clearInterval(this._silenceWatch);
         let silent = 0;
@@ -2199,7 +2247,7 @@ class MeshCoreApp {
         this._silenceWatch = setInterval(() => {
             silent = this._heard ? 0 : silent + 1;
             this._heard = false;
-            if (silent >= 9) {
+            if (silent >= 9 && (this.conn.mode !== 'repeater' || this._naps === false)) {
                 console.warn('Nothing has come from the device for 90 s — treating the link as dropped');
                 this.onDisconnected();
             } else if (silent >= 4 && this.conn.mode === 'companion') {
@@ -2255,8 +2303,11 @@ class MeshCoreApp {
         await new Promise(r => setTimeout(r, 150));
         if (this.serialPort !== port) return;
         this._logStopped = false;
-        await this._serialWriteText('log start\r\n');   // enable packet logging to file
-        await this._serialWriteText('log erase\r\n');   // drop stale backlog; we timestamp at reception
+        this._naps = null;
+        if (!this._sawRepeaterRaw) {        // (else it is a logging build, see _handleRepeaterRaw)
+            await this._cli('log start');   // enable packet logging to file
+            await this._cli('log erase');   // drop stale backlog; we timestamp at reception
+        }
         // A drop during the command burst above swaps serialPort out — bail
         // before we finalise a "Connected" state the live port no longer backs.
         if (this.serialPort !== port) return;
@@ -2307,6 +2358,31 @@ class MeshCoreApp {
     async _serialWriteText(text) {
         if (!this.serialPort) return;
         return this._serialWriteBytes(new TextEncoder().encode(text));
+    }
+
+    // Give a repeater a command. One at a time: the next goes out when it has
+    // answered this one ("  -> …"), or when nothing has come for half a second.
+    // Room servers, and repeaters with firmware older than v1.10, take commands
+    // that arrive together for a single one. The promise is settled at that
+    // moment, too. `sent` is called when the command goes out.
+    _cli(command, sent) {
+        const port = this.serialPort;
+        const answered = (this._cliTurn ?? Promise.resolve()).then(() => new Promise((resolve, reject) => {
+            if (!port || this.serialPort !== port) { resolve(); return; }
+            this._cliNow = command;
+            sent?.();
+            let timer;
+            const heard = this._cliHeard = (answer = false) => {
+                clearTimeout(timer);
+                if (this._cliHeard !== heard) return;
+                if (!answer) { timer = setTimeout(heard, 500, true); return; }
+                this._cliHeard = null;
+                resolve();
+            };
+            this._serialWriteText(command + '\r\n').then(() => heard(), e => { reject(e); heard(true); });
+        }));
+        this._cliTurn = answered.catch(() => {});
+        return answered;
     }
 
     async _startSerialReadLoop(port) {
@@ -2363,14 +2439,17 @@ class MeshCoreApp {
     _onSerialText(chunk) {
         this._serialTextBuffer += this._textDecoder.decode(chunk, { stream: true });
         let nl;
-        while ((nl = this._serialTextBuffer.indexOf('\n')) >= 0) {
-            const line = this._serialTextBuffer.slice(0, nl).replace(/\r$/, '').trim();
+        // (A \r ends a line as well. On boards that get one character at a time,
+        // old firmware answers right behind the one in the echo of the command.)
+        while ((nl = this._serialTextBuffer.search(/[\r\n]/)) >= 0) {
+            const line = this._serialTextBuffer.slice(0, nl).trim();
             this._serialTextBuffer = this._serialTextBuffer.slice(nl + 1);
             if (line) {
                 try { this._handleRepeaterLine(line); }
                 catch (e) { console.error('Repeater line error:', e, line); }
             }
         }
+        this._cliHeard?.();   // (see _cli)
     }
 
     _handleRepeaterLine(line) {
@@ -2387,12 +2466,33 @@ class MeshCoreApp {
         // Packet-log summary line, e.g.:
         //  12:34:56 - 1/6/2026 U: RX, len=22 (type=2, route=D, payload_len=20) SNR=13 RSSI=-5 score=1000 [C7 -> 43]
         const m = line.match(/^(\d{2}):(\d{2}):(\d{2}) - (\d{1,2})\/(\d{1,2})\/(\d{4}) U: (RX|TX|TX FAIL!), len=(\d+) \(type=(\d+), route=([DF]), payload_len=(\d+)\)(?:\s+SNR=(-?\d+)\s+RSSI=(-?\d+)\s+score=(-?\d+))?(?:\s*\[([0-9A-Fa-f]{2}) -> ([0-9A-Fa-f]{2})\])?/);
-        if (m) { this._sawRepeaterReply = this._sawLogLine = true; this._handleRepeaterLogLine(m); return; }
+        if (m) {
+            this._sawRepeaterReply = this._sawLogLine = true;
+            if (!this._isReadAgain(line)) this._handleRepeaterLogLine(m);
+            return;
+        }
 
         // CLI reply text — strip the "  -> " prefix the repeater puts on line 1.
         const body = line.replace(/^->\s*/, '');
         // A "  -> ..." prefixed line is a CLI reply → this really is a repeater.
-        if (body !== line) this._sawRepeaterReply = true;
+        if (body !== line) { this._sawRepeaterReply = true; this._cliHeard?.(true); }
+
+        // The answer to "powersaving" (ours, or typed in the console) follows
+        // its echo: "on…" or "off", "Unknown command" on firmware before v1.12.
+        // Before v1.16, "powersaving on" and "… off" are answered with "ok". It
+        // may come late: with "on", a board falls asleep right away.
+        if (/^powersaving\b/.test(line)) { this._napsNext = line; if (line !== 'powersaving') this._naps = null; return; }
+        if (this._napsNext) {
+            const naps = /^on\b/.test(body === 'ok' ? this._napsNext.slice(12) : body);
+            this._napsNext = false;
+            if (naps && !this._naps) this._cliAppend('Power saving is on. An ESP32 board then sleeps between the packets, hardly hears the app, '
+                + 'and packets come in late. To measure, turn it off: powersaving off', 'cli-note');
+            this._naps = naps;
+            return;
+        }
+
+        // The echo of 'log': the dump begins (the last one may have been cut off).
+        if (line === 'log') { this._logAt = 0; return; }
 
         // End of a 'log' dump → erase the file so the next dump is only-new. But
         // not an empty one: a packet logged meanwhile would be lost. (Only once
@@ -2400,9 +2500,11 @@ class MeshCoreApp {
         if (body === 'EOF') {
             this._emptyDumps = this._sawLogLine ? 0 : (this._emptyDumps ?? 0) + 1;
             this._sawLogLine = false;
-            if (this._emptyDumps % 24 === 0) this._serialWriteText('log erase\r\n').catch(() => {});
+            this._logAt = 0;
+            if (this._emptyDumps % 24 === 0) this._cli('log erase');
             return;
         }
+        if (body === 'log erased') { this._logRead = []; return; }
 
         // Reply to our 'get radio' probe: "> 869.525,250,11,5" (freq MHz, BW
         // kHz, SF, CR). Matched BEFORE the positional lat/lon queue — a 4-field
@@ -2458,6 +2560,18 @@ class MeshCoreApp {
         // Other replies (logging on/off, -none-, errors, command echoes) ignored.
     }
 
+    // A line of the packet log: have we had it before? The log starts again with
+    // the same lines if they couldn't be erased (say the repeater has fallen
+    // asleep before it got the command). They count once.
+    _isReadAgain(line) {
+        if (this._sawRepeaterRaw) return false;   // (printed at once, not read from the log)
+        const at = this._logAt++;
+        if (this._logRead[at] === line) return true;
+        this._logRead.length = at;
+        this._logRead.push(line);
+        return false;
+    }
+
     // Decode a RAW packet dump and queue it for pairing with the summary line
     // that carries SNR/RSSI, giving full last-hop attribution.
     //
@@ -2476,7 +2590,7 @@ class MeshCoreApp {
             // with and would otherwise land as phantom 'unknown' duplicates next to
             // the real identified entry.
             this._stopLogPolling();
-            this._stopRepeaterLog();
+            this._stopRepeaterLog().catch(() => {});
         }
         let packet;
         try { packet = MeshCoreDecoder.decode(hex); } catch (e) { return; }
@@ -2578,17 +2692,15 @@ class MeshCoreApp {
         this._repeaterLat = null;
         this._repeaterLon = null;
         this._pendingPosFields = ['lat', 'lon'];
-        // Await between writes — the serial writer is single-locked, so firing
-        // both at once would make the second getWriter() throw.
-        await this._serialWriteText('get lat\r\n').catch(() => {});
-        await this._serialWriteText('get lon\r\n').catch(() => {});
+        await this._cli('get lat').catch(() => {});
+        await this._cli('get lon').catch(() => {});
         // Radio settings ride along: the reply ("> freq,bw,sf,cr") is
         // self-describing, so it needs no slot in the ordered pos queue.
-        await this._serialWriteText('get radio\r\n').catch(() => {});
+        await this._cli('get radio').catch(() => {});
         // Node name last — its reply ("> <any text>") is recognised by being
         // the one awaited free-form reply left after the structured ones.
         this._pendingNameQuery = true;
-        await this._serialWriteText('get name\r\n').catch(() => {});
+        await this._cli('get name').catch(() => {});
         clearTimeout(this._posQueryTimer);
         this._posQueryTimer = setTimeout(() => {
             this._pendingPosFields = [];
@@ -3130,26 +3242,36 @@ class MeshCoreApp {
         }
         const log = /^log (start|stop)/.exec(cmd);
         if (log) this._logStopped = log[1] === 'stop';
-        const t = performance.now();
         // Reply window: open for up to 4 s waiting for the first line, then
         // kept open 1 s past the latest reply line (multi-line replies such as
-        // "neighbors"), never beyond 10 s in total.
-        this._cliPending = { cmd, sentAt: t, until: t + 4000, hardStop: t + 10000, echoed: false, got: 0 };
-        try { await this._serialWriteText(cmd + '\r\n'); }
-        catch (e) { this._cliPending = null; this._cliAppend('Write failed: ' + (e?.message || e), 'cli-note'); return; }
-        setTimeout(() => {
-            if (this._cliPending?.sentAt === t && !this._cliPending.got) {
-                this._cliPending = null;
+        // "neighbors"), never beyond 10 s in total. It opens when the command
+        // goes out; until then (10 s at most) the polls wait for it.
+        const p = this._cliPending = { cmd, sentAt: Infinity, until: performance.now() + 10000, echoed: false, got: 0 };
+        this._cli(cmd, () => {
+            this._cliPending = p;
+            p.sentAt = performance.now();
+            p.until = p.sentAt + 4000;
+            p.hardStop = p.sentAt + 10000;
+            setTimeout(() => {
+                if (p.got) return;
+                if (this._cliPending === p) this._cliPending = null;
                 this._cliAppend('(no reply)', 'cli-note');
-            }
-        }, 4100);
+            }, 4100);
+        }).catch(e => {
+            p.got = 1;
+            if (this._cliPending === p) this._cliPending = null;
+            this._cliAppend('Write failed: ' + (e?.message || e), 'cli-note');
+        });
     }
 
     _cliTap(line) {
         if (!this._cliBusy()) return;
         const p = this._cliPending;
+        if (performance.now() < p.sentAt) return;   // it hasn't gone out yet
         // Packet-log output is never a command reply.
         if (/U RAW:/.test(line) || /^\d{2}:\d{2}:\d{2} - \d{1,2}\/\d{1,2}\/\d{4} U: /.test(line)) return;
+        // The echo of the next command, one of the app's own: the reply is over.
+        if (line === this._cliNow && line !== p.cmd) { this._cliPending = null; return; }
         // The CLI echoes the typed command first; anything before that echo
         // is the tail of an earlier (background poll) command. Firmware that
         // doesn't echo: start showing lines shortly after the send instead.
@@ -3166,20 +3288,25 @@ class MeshCoreApp {
     _startRepeaterPolling() {
         this._stopRepeaterPolling();
         const alive = () => this.conn.mode === 'repeater' && this.serialPort;
-        // Skipped while a console command is in flight, so its reply isn't
-        // interleaved with the poll output (see _cliBusy).
-        this._neighborPollTimer = setInterval(() => {
-            if (alive() && !this._cliBusy()) this._serialWriteText('neighbors\r\n').catch(() => {});
-        }, 5000);
+        // A round of commands: at once, and again every `ms`. Skipped while a
+        // console command is in flight, so its reply isn't interleaved with the
+        // poll output (see _cliBusy), and while the last round is still running
+        // (a long log takes seconds).
+        const poll = (ms, round) => {
+            let running = false;
+            const ask = async () => {
+                if (running || !alive() || this._cliBusy()) return;
+                running = true;
+                try { for (const c of round()) if (!this._cliBusy()) await this._cli(c); } catch (e) {}
+                running = false;
+            };
+            ask();
+            return setInterval(ask, ms);
+        };
+        this._neighborPollTimer = poll(5000, () => this._naps == null ? ['powersaving', 'neighbors'] : ['neighbors']);
         // ("log start" every time: a repeater that has restarted by itself logs
         // nothing any more, and the port may have stayed open.)
-        const readLog = () => this._serialWriteText((this._logStopped ? '' : 'log start\r\n') + 'log\r\n').catch(() => {});
-        this._logPollTimer = setInterval(() => {
-            if (alive() && !this._cliBusy()) readLog();
-        }, 2500);
-        // Seed immediately on connect.
-        this._serialWriteText('neighbors\r\n').catch(() => {});
-        readLog();
+        if (!this._sawRepeaterRaw) this._logPollTimer = poll(2500, () => this._logStopped ? ['log'] : ['log start', 'log']);
     }
 
     _stopRepeaterPolling() {
@@ -3197,8 +3324,9 @@ class MeshCoreApp {
     // it does so until it restarts, into the flash memory that holds its
     // settings, too. On an nRF52 board (28 kB) that is full after some 250
     // packets.
-    _stopRepeaterLog() {
-        return this._serialWriteText('log stop\r\nlog erase\r\n').catch(() => {});
+    async _stopRepeaterLog() {
+        await this._cli('log stop');
+        await this._cli('log erase');
     }
 
     // Wrap a MeshCore command in a serial frame and write it to the port.
@@ -3522,11 +3650,11 @@ class MeshCoreApp {
         // Repeater CLI: trigger an active neighbour discovery. Responses refresh
         // the repeater's neighbours table (ingested by a later phase).
         if (this.conn.mode === 'repeater') {
-            await this._serialWriteText('discover.neighbors\r\n');
+            await this._cli('discover.neighbors');
             if (btn) { btn.textContent = 'Discovering…'; setTimeout(() => { btn.textContent = 'Discover nodes'; }, 2000); }
             // Read the table back once responses have had time to arrive (the
             // periodic poll would catch them too, just less promptly).
-            setTimeout(() => this._serialWriteText('neighbors\r\n').catch(() => {}), 1500);
+            setTimeout(() => this._cli('neighbors'), 1500);
             return;
         }
         if (this._discoverActive) return; // prevent double-click overlap
@@ -4490,6 +4618,9 @@ class MeshCoreApp {
         // replay/import end with an authoritative _loadTablePage instead (and
         // never reach this point).
         if (this.model.opened) {
+            // (Its time may be before that of the page: it has waited for a
+            // position, or the clock has been set back.)
+            this.table.rewindCacheAt(now - 1);
             this.table.noteIngest(hash, canonicalKey, isNewHash);
         }
 
@@ -5605,7 +5736,7 @@ class MeshCoreApp {
         // Display is "All" (nothing older exists then).
         if (isFinite(this.windows.displayMs)) autoTMin = now - this.windows.displayMs;
         else if (!hasAnyData) autoTMin = now - defaultWindow;
-        else if (isFinite(this.windows.retentionMs)) autoTMin = now - this.windows.retentionMs;
+        else if (isFinite(this.windows.retentionMs)) autoTMin = this.windows.displayCutoff();
         else {
             autoTMin = allInPts.length ? this._earliestTime(allInPts) : Infinity;
             if (allOutPts.length) autoTMin = Math.min(autoTMin, this._earliestTime(allOutPts));
@@ -6407,20 +6538,20 @@ class MeshCoreApp {
             // replay (its RAM window is measured from this clock, so an old
             // session isn't replayed empty), the first render and the wide-view
             // rebuild so all of them use this window.
-            if (!this._collecting) {
-                try {
-                    const span = await this.model.obsSpan(-Infinity, Infinity);
-                    if (span) this.windows.frozenAt = span.max + 1000;
-                    // A resumed session holding data older than a finite
-                    // Auto-remove: the next cleanup tick would delete what the
-                    // user just chose to load — keep it, as an import does.
-                    // Only when ALL of it is older (an old session): a capture
-                    // that merely ran longer than its Auto-remove — e.g. after a
-                    // reload or crash recovery — keeps the user's setting.
-                    if (span && isFinite(this.windows.retentionMs)
-                        && span.max < Date.now() - this.windows.retentionMs) this._disableAutoRemove();
-                } catch (_) {}
-            }
+            try {
+                const span = await this.model.obsSpan(-Infinity, Infinity);
+                if (span && !this._collecting) this.windows.frozenAt = span.max + 1000;
+                // A resumed session holding data older than a finite
+                // Auto-remove: the next cleanup tick would delete what the
+                // user just chose to load — keep it, as an import does.
+                // Only when ALL of it is older (an old session): a capture
+                // that merely ran longer than its Auto-remove — e.g. after a
+                // reload or crash recovery — keeps the user's setting.
+                // (A packet from when the device's clock was ahead says nothing.)
+                const past = isFinite(this.windows.retentionMs) && await this.model.obsSpan(-Infinity, Date.now());
+                if (past && past.max < Date.now() - this.windows.retentionMs) this._disableAutoRemove();
+            } catch (_) {}
+            this._ageChecked = true;   // (cleanup() has waited for that)
             await this._replayWindow();
             this._scheduleChartRender();
             this._renderMsgTable();
@@ -6522,23 +6653,26 @@ class MeshCoreApp {
     // (Re)build the disk render caches (chart overlay, map grid, paginated table)
     // for the current Display window. Called on Display-window change. Pre-ready
     // the caches stay empty and the views render from the RAM tail alone (same
-    // code path, no separate branch).
-    async _refreshWideView(showLoading = false) {
+    // code path, no separate branch). `keepView`: only the time the views reach
+    // back to has changed, so leave the user where they are.
+    async _refreshWideView(showLoading = false, keepView = false) {
         if (!this.model.ready) return;
         // Switching to a wide/"All" window over a big capture rebuilds the map,
         // table and chart caches off disk — slow enough to want a spinner. Only
         // armed for the user-initiated Display change (showLoading).
         const doneLoading = showLoading ? this._beginLoadingModal() : () => {};
-        this._lastMapView = null;       // new window → start from full extent
+        if (!keepView) this._lastMapView = null;   // new window → start from full extent
+        const view = this._lastMapView;
         this.mapCache.dropLayers();     // window changed → recompute the base layer
-        this.charts.dropLayers();       // window changed → rebuild the bucket cache
+        if (!keepView) this.charts.dropLayers();   // window changed → rebuild the bucket cache
         await this.model.flush();
         const boundary = Date.now();    // rewind the tail base only after caches land
         try {
             await Promise.all([
-                this.mapCache.refresh(),      // spatial downsample for the 3D map
-                this._loadTablePage(0, true), // paginate the packet table over disk
+                this.mapCache.refresh(view?.bbox, view?.mpp),   // spatial downsample for the 3D map
+                this._loadTablePage(keepView ? this.table.page : 0, true),   // paginate the packet table over disk
                 this.charts.rebuildBase(),    // time-bucket cache for the 2D charts
+                this.charts.rebuildZoomLayer(),   // (if they are zoomed)
             ]);
             // Rewind the table's tail boundary to the pre-rebuild instant so the
             // live tail and the rebuilt caches can't leave a gap between them.
@@ -6577,9 +6711,19 @@ class MeshCoreApp {
         const agg = this.charts.aggregateRepeaterStats();
         if (!agg) { if (this.model.ready) this.charts.ensureBase(); return; }
         const changed = this.columns.mergeDiskAggregates(agg);
-        if (changed) {
+        // Forget those the tables would show though neither disk nor memory has a
+        // packet of theirs any more: it has been deleted, and now the window
+        // reaches back that far. (Those older than the window are only hidden. An
+        // ambiguous one, "a/b", needs its parts, or it would turn into one.)
+        const kept = new Set([...agg.keys(), ...this.chartPoints.map(p => p.col)]);
+        for (const col of [...kept]) for (const part of col.split('/')) kept.add(part);
+        const cutoff = this.windows.displayCutoff();
+        const gone = [...this.columns.statsEntries()].filter(([col, d]) => d.lastSeen >= cutoff && !kept.has(col)).map(([col]) => col);
+        for (const col of gone) this.columns.remove(col);
+        if (changed || gone.length) {
             this._sortColumns();
             this._renderRepTable();
+            if (gone.length) this._renderMsgTable();
             this._updateStats();
         }
     }
@@ -6656,7 +6800,9 @@ class MeshCoreApp {
         // RAM is bounded by the render budget (and never exceeds retention).
         // Disk keeps full history when Auto-remove is "Never"; when it is finite,
         // history is truly deleted from disk too.
-        if (isFinite(this.windows.retentionMs) && this.model.ready) {
+        // (Not before _initStore has looked whether that would be all of the
+        // capture that the user has just chosen to load.)
+        if (isFinite(this.windows.retentionMs) && this.model.ready && this._ageChecked) {
             this.model.pruneOlderThan(wallNow - this.windows.retentionMs)
                 .then(n => this._afterDiskPrune(n));
         }
@@ -6667,15 +6813,10 @@ class MeshCoreApp {
         const lifetime = this.windows.ramWindowMs(this.model.opened);
         this._ramSince = Math.max(this._ramSince, now - lifetime);
         // The Display window moves on. While the number of packets in it comes
-        // from the table (see _updateStats), count them again.
+        // from the table (see _updateStats), count them again. (With "All" it is
+        // counted when some have been deleted, see _afterDiskPrune.)
         if (this.windows.frozenAt == null && isFinite(this.windows.displayMs) && !this._ramHasDisplay()
-                && this.model.ready && !document.hidden) {
-            this.table.recount().then(offEnd => {
-                if (offEnd) return this._loadTablePage(this.table.pageCount - 1);
-                this._refreshTablePager();
-                this._updateStats();
-            }).catch(e => console.warn('Recount failed:', e));
-        }
+                && this.model.ready && !document.hidden) this._recount();
         const toRemove = [];
         for (const [hash, data] of this.model.recentEntries()) {
             if (now - data.lastSeen > lifetime) toRemove.push(hash);
@@ -6684,11 +6825,8 @@ class MeshCoreApp {
         if (!toRemove.length) {
             // No recent-window packets expired, but chartPoints / map points may still need pruning
             if (isFinite(lifetime)) {
-                const cutoff = now - lifetime;
                 const before = this.chartPoints.length;
-                this.chartPoints = this.chartPoints.filter(p => p.time >= cutoff);
-                this._sentSnrHistory = this._sentSnrHistory.filter(p => p.time >= cutoff);
-                this.signalMap?.purgeOlderThan(cutoff);
+                this._dropOldPoints(now - lifetime);
                 if (this.chartPoints.length !== before) this._rebuildAfterPrune();
             }
             const prev = this.columns.list.join('|');
@@ -6708,11 +6846,7 @@ class MeshCoreApp {
                 const data = this.model.recentGet(hash);
                 if (data && data.lastSeen <= cutoff) this.model.recentDelete(hash);
             }
-            if (isFinite(lifetime)) {
-                this.chartPoints = this.chartPoints.filter(p => p.time >= cutoff);
-                this._sentSnrHistory = this._sentSnrHistory.filter(p => p.time >= cutoff);
-            }
-            this.signalMap?.purgeOlderThan(cutoff);
+            if (isFinite(lifetime)) this._dropOldPoints(cutoff);
             this._rebuildAfterPrune();
             this._sortColumns();
             this._renderMsgTable();
@@ -6720,6 +6854,28 @@ class MeshCoreApp {
             this._updateStats();
             this._updateEmptyState();
         }, 400);
+    }
+
+    // Forget the points older than `cutoff` — but outgoing ones, of which there
+    // are few, not before they leave the Display window: unlike the others, the
+    // charts and the map don't keep them (see charts.hasSent).
+    _dropOldPoints(cutoff) {
+        const sentCutoff = Math.min(cutoff, this.windows.displayCutoff());
+        this.chartPoints = this.chartPoints.filter(p => p.time >= cutoff);
+        this._sentSnrHistory = this._sentSnrHistory.filter(p => p.time >= sentCutoff);
+        this.signalMap?.purgeOlderThan(cutoff, sentCutoff);
+    }
+
+    // Count the packets of the Display window on disk again: they leave it as
+    // time goes by, or have been deleted.
+    _recount() {
+        const before = this.table.hashCount;
+        this.table.recount().then(offEnd => {
+            if (offEnd) return this._loadTablePage(this.table.pageCount - 1);
+            if (this.table.hashCount < before) this._renderMsgTable();
+            this._refreshTablePager();
+            this._updateStats();
+        }).catch(e => console.warn('Recount failed:', e));
     }
 
     // After chartPoints have been pruned: dissolve stale collision columns,
@@ -6745,7 +6901,7 @@ class MeshCoreApp {
                     if (!ck.includes('/')) continue;
                     const comps = ck.split('/');
                     if (!comps.includes(oldCol)) continue;
-                    const newCk = comps.map(c => c === oldCol ? bestRawId : c).sort().join('/');
+                    const newCk = ColumnKey.collisionKeyOf(comps.map(c => c === oldCol ? bestRawId : c));
                     if (newCk !== ck) this.columns.rename(ck, newCk);
                 }
             }
@@ -6865,9 +7021,10 @@ class MeshCoreApp {
     }
 
     // A disk prune deleted `deletedHashes` hash records — keep the RAM-maintained
-    // pager count in sync immediately (it is otherwise only incremented at ingest
-    // and recounted on page loads). If the current page fell off the end, load
-    // the new last page so the snapshot matches the pager.
+    // pager count in sync (it is otherwise only incremented at ingest and
+    // recounted on page loads). If the current page fell off the end, the new
+    // last page is loaded, so the snapshot matches the pager. How many of them
+    // were in the Display window, only the disk can tell.
     _afterDiskPrune(deletedHashes) {
         if (!deletedHashes) return;
         if (this.table.narrowed || this.table.textFiltered) {
@@ -6878,11 +7035,7 @@ class MeshCoreApp {
             this._loadTablePage(this.table.page, true);
             return;
         }
-        if (this.table.dropHashes(deletedHashes)) {
-            this._loadTablePage(this.table.pageCount - 1);   // page fell off the end
-        } else {
-            this._refreshTablePager();
-        }
+        this._recount();
     }
 
 
@@ -7660,11 +7813,10 @@ class MeshCoreApp {
         this._updateExportBtn();
         const displayCutoff = this.windows.displayCutoff();
         // "Active" = unique packets in the Display window. If memory doesn't have
-        // them all, take the table's count, which comes from disk.
-        const visibleHashes = this._ramHasDisplay()
-            ? Array.from(this.model.recentValues()).filter(d => d.lastSeen >= displayCutoff).length
-            : this.table.hashCount;
-        this.activeHashesEl.textContent = visibleHashes;
+        // them all, take the table's count, which comes from disk. (There, a
+        // finite Auto-remove goes on after Stop; the views keep what they show.)
+        const inMemory = Array.from(this.model.recentValues()).filter(d => d.lastSeen >= displayCutoff).length;
+        this.activeHashesEl.textContent = this._ramHasDisplay() ? inMemory : Math.max(inMemory, this.table.hashCount);
         this.totalRxEl.textContent = this.totalRxCount;
         const visibleRepeaters = displayCutoff
             ? Array.from(this.columns.statsEntries())
@@ -7722,12 +7874,12 @@ class MeshCoreApp {
 
     _visibleSentSnrPts() {
         // Sent points are few, so the disk layer plus a plain live tail (points
-        // newer than the layer) suffices. While zoomed, clamp the tail to the
+        // the layer doesn't have) suffices. While zoomed, clamp the tail to the
         // zoom window so out-of-window stars don't skew the Y bounds.
         const cutoff = this.windows.displayCutoff();
         const z = this._chartZoom;
         const tail = this._sentSnrHistory.filter(p =>
-            p.time > this.charts.sentAt &&
+            !this.charts.hasSent(p) &&
             (!cutoff || p.time >= cutoff) &&
             (!z || (p.time >= z.tMin && p.time <= z.tMax)));
         const layer = this.charts.sentPoints();
@@ -7779,7 +7931,7 @@ class MeshCoreApp {
 
     _updateExportBtn() {
         if (!this.exportCsvBtn) return;
-        this.exportCsvBtn.disabled = !!this._importing || !this._canExport();
+        this.exportCsvBtn.disabled = !!this._importing || !!this._exporting || !this._canExport();
         this._exportTitle ??= this.exportCsvBtn.title;
         this.exportCsvBtn.title = this._importing ? 'Available when the import has finished' : this._exportTitle;
     }
@@ -7787,7 +7939,8 @@ class MeshCoreApp {
     _canExport() { return this.model.ready || this.model.recentSize > 0 || this.model.stuck; }
 
     async _exportCsv() {
-        if (this._importing || !this._canExport()) return;
+        if (this._importing || this._exporting || !this._canExport()) return;
+        this._exporting = true;
 
         // Building the CSV for a big capture (reading every observation off
         // disk, then serialising) can take several seconds before the save
@@ -7797,15 +7950,17 @@ class MeshCoreApp {
         // across every exit (SAF picker, save-picker, cancel, fallback, throw).
         const btn = this.exportCsvBtn;
         const prevText = btn?.textContent;
-        const prevDisabled = btn?.disabled ?? false;
-        if (btn) { btn.textContent = 'Exporting…'; btn.disabled = true; }
+        if (btn) btn.textContent = 'Exporting…';
+        this._updateExportBtn();
         this._setExportPreparing(true);
         await new Promise(r => setTimeout(r, 0));
         try {
             await this._buildAndSaveCsv();
         } finally {
             this._setExportPreparing(false);
-            if (btn) { btn.textContent = prevText; btn.disabled = prevDisabled; }
+            this._exporting = false;
+            if (btn) btn.textContent = prevText;
+            this._updateExportBtn();
         }
     }
 
@@ -7976,6 +8131,7 @@ class MeshCoreApp {
             this.windows.retentionMs = Infinity;
             Store.set('ttl', 'Infinity');
             this._updateHideSelectOptions();
+            this.signalMap?.setDisplayCutoff?.(this.windows.displayCutoff());
         }
     }
 
@@ -8370,11 +8526,15 @@ class MeshCoreApp {
         // Serial teardown is handled synchronously inside onDisconnected().
         if (this.conn.transportKind === 'serial') {
             if (this.conn.mode === 'repeater' && this.conn.established && !restarting) {
-                const port = this.serialPort;
+                const port = this.serialPort, pause = ms => new Promise(r => setTimeout(r, ms));
                 this._stopRepeaterPolling();
-                // (and time for the command to leave before we close)
-                await Promise.race([this._stopRepeaterLog(), new Promise(r => setTimeout(r, 500))]);
-                await new Promise(r => setTimeout(r, 200));
+                await Promise.race([this._stopRepeaterLog().catch(() => {}), pause(1000)]);
+                if (this.serialPort === port && this._cliHeard) {
+                    // No answer yet. It may be busy with a long log: then it
+                    // reads this afterwards, also when we have left.
+                    this._serialWriteText('log stop\r\n').catch(() => {});
+                    await pause(200);
+                }
                 if (this.serialPort !== port) return;   // gone meanwhile
             }
             this._serialClosing = true;
@@ -8466,12 +8626,15 @@ class MeshCoreApp {
             this.serialPort = null;
             Promise.resolve().then(() => sp.close()).catch(() => {});
         }
+        this._cliHeard?.(true);   // nobody will answer any more (see _cli)
         this._serialReadBuffer = new Uint8Array(0);
         this._serialTextBuffer = '';
         // (transport kind and mode are reset by conn.drop() at the tail below)
         this._sawCompanionFrame = false;
         this._sawRepeaterReply = false;
         this._sawRepeaterRaw = false;
+        this._naps = null;
+        this._napsNext = false;
         this._repeaterStockNoticed = false;
         this._pendingRaw = [];
         this._pendingPosFields = [];

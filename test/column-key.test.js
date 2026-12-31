@@ -168,6 +168,17 @@ test('resolveColumn: a new sibling widens the collision key and becomes its own 
     assert.ok(!r.cols.includes('12AB/12CD'));
 });
 
+test('resolveColumn: no collision key names an id twice', () => {
+    let r = resolve('12AB', ['12AB/12CD', '12CD'], { '12AB/12CD': 1 });                   // a sibling that is in it already
+    assert.equal(r.key, '12AB');
+    assert.deepEqual(r.cols, ['12AB/12CD', '12CD', '12AB']);
+    r = resolve('12ABCD', ['12AB/12ABCD/12EF'], { '12AB/12ABCD/12EF': 1 });               // a component is refined to another one
+    assert.deepEqual(r.cols, ['12ABCD/12EF']);
+    r = resolve('12ABCD', ['12AB', '12AB/12ABCD/12EF', '12EF'], { '12AB': 2, '12EF': 2, '12AB/12ABCD/12EF': 1 });   // …or promoted
+    assert.equal(r.key, '12ABCD');
+    assert.deepEqual(r.cols, ['12ABCD', '12ABCD/12EF', '12EF']);
+});
+
 test('resolveColumn: a short ambiguous id stays in the existing collision key', () => {
     const r = resolve('12', ['12AB/12CD'], { '12AB/12CD': 1 });
     assert.equal(r.key, '12AB/12CD');              // dest unchanged, no new column

@@ -42,6 +42,7 @@ export class TableCache {
     #filteredTotal = null;       // effective row total under the active filters (null = unfiltered)
     #firstPageColCounts = new Map(); // per-column occurrences on page 0 (column sort key #2)
     #loadSeq = 0;                // guards concurrent loadPage calls (newest wins wholly)
+    #cameIn = 0;                 // new hashes since the page was opened (see recount)
 
     constructor(model, { pageSize = 100, resolveCol, narrowFn, narrowKey, displayCutoff,
                          msgFilter = () => '', rowMatches = () => true }) {
@@ -104,7 +105,7 @@ export class TableCache {
     // hears it for the first time — guard on the index being current for the
     // active narrowing), and recompute the page count.
     noteIngest(hash, canonicalKey, isNewHash) {
-        if (isNewHash) this.#hashCount++;
+        if (isNewHash) { this.#hashCount++; this.#cameIn++; }
         const narrowFn = this.#deps.narrowFn();
         const wasInNarrow = this.#narrowSet?.has(hash) ?? false;
         if (this.#narrowHashes && narrowFn
@@ -154,11 +155,13 @@ export class TableCache {
     // same as dropHashes. (The total of an active filter stays as it is.)
     async recount() {
         const seq = this.#loadSeq;
-        await this.#model.flush();
-        const n = await this.#model.countHashes(this.#deps.displayCutoff() || undefined);
+        await this.#model.flush();   // (writes what comes in meanwhile, too)
+        const before = this.#cameIn, n = await this.#model.countHashes(this.#deps.displayCutoff() || undefined);
         if (seq !== this.#loadSeq) return false;   // a page load has counted meanwhile
-        if (this.#filteredTotal != null) { this.#hashCount = n; return false; }
-        return this.dropHashes(this.#hashCount - n);
+        // (Packets that have come in while it was counting stay counted.)
+        const gone = this.#hashCount - (n + this.#cameIn - before);
+        if (this.#filteredTotal != null) { this.#hashCount -= gone; return false; }
+        return this.dropHashes(gone);
     }
 
     // True (once) when the combined filter key (repeater narrowing + message
@@ -245,7 +248,7 @@ export class TableCache {
         const winFrom = this.#deps.displayCutoff() || undefined;
         // Authoritative count from disk; between loads it is maintained in RAM
         // (noteIngest) so the pager needs no disk reads.
-        const hashCount = await this.#model.countHashes(winFrom);
+        const before = this.#cameIn, hashCount = await this.#model.countHashes(winFrom);
         const narrowKeyApplied = this.#deps.narrowKey() + '\x1f' + this.#deps.msgFilter();
         const narrowed = this.#deps.narrowFn() != null;
         if (narrowed && !this.#narrowHashes) await this.#buildNarrowIndex();
@@ -289,7 +292,7 @@ export class TableCache {
         // A newer loadPage started while this one was reading disk — drop this
         // result whole rather than committing a stale snapshot over the new one.
         if (seq !== this.#loadSeq) return;
-        this.#hashCount = hashCount;
+        this.#hashCount = hashCount + this.#cameIn - before;   // (and what has come in meanwhile)
         this.#narrowKeyApplied = narrowKeyApplied;
         if (!narrowed) this.#narrowHashes = this.#narrowSet = null;
         this.#filteredTotal = listed ? total : null;

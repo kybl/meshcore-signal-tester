@@ -23,7 +23,7 @@ export class ChartCache {
     #zoomLayer = null;       // finer buckets over the zoom window {cells, width, lo, from, to}
     #renderPoints = [];      // chart render array, derived from the active layer
     #sentPoints = [];        // outgoing-SNR layer (disk) — live tail lives in the app
-    #sentAt = 0;             // time the sent layer reflects
+    #sentKeys = new Set();   // what is in it (see hasSent)
     #arrTimer = null;        // coalesces bucket upserts into one array rebuild
     #building = false;       // a rebuildBase() is in flight (self-heal guard)
     #inflight = 0;           // rebuildBase() calls in flight (any caller)
@@ -38,9 +38,11 @@ export class ChartCache {
     }
 
     get hasBase() { return this.#base != null; }
-    get sentAt()  { return this.#sentAt; }
     renderPoints() { return this.#renderPoints; }
     sentPoints()   { return this.#sentPoints; }
+    // Is this outgoing point in the layer? (Its time doesn't tell: a point may
+    // still have been waiting to be saved when the layer was read.)
+    hasSent(p)     { return this.#sentKeys.has(p.label + '|' + p.time); }
 
     // Re-establish the wide/All bucket cache if it is missing during live
     // capture. That cache is the ONLY source the charts read in a wide window,
@@ -50,7 +52,7 @@ export class ChartCache {
     // debounced and non-overlapping, so capture recovers on its own.
     ensureBase() {
         if (!this.#model.ready || this.#building) return;
-        if (Date.now() - this.#healAt < 1000) return;
+        if (Math.abs(Date.now() - this.#healAt) < 1000) return;   // (the clock may be set back)
         this.#healAt = Date.now();
         this.#building = true;
         this.rebuildBase().finally(() => { this.#building = false; });
@@ -97,10 +99,16 @@ export class ChartCache {
         const from = isFinite(lifetime) ? nowRef - lifetime : -Infinity;
         try {
             const { buckets, width, lo } = await this.#model.bucketObs(from, nowRef, this.#bucketCount);
+            // Packets from the future (the clock was ahead) belong to it as well.
+            const later = [];
+            await this.#model.eachObs(nowRef + 1, Infinity, o => { later.push(o); });
             if (this.#deps.displayLifetime() !== lifetime) return;
             const cells = new Map();
             for (const b of buckets) cells.set(b.rawId + '|' + b.bIdx, b);
             this.#base = { cells, width, lo };
+            const key = (time, rawId, hash) => `${time}|${rawId}|${hash ?? ''}`;
+            const queued = new Set(this.#pending.map(p => key(p[0], p[3], p[5])));
+            for (const o of later) if (!queued.has(key(o.time, o.rawId, o.hash))) this.#fold(this.#base, o.time, o.snr, o.rssi, o.rawId, null, o.hash);
             for (const p of this.#pending) if (p[0] > nowRef) this.#fold(this.#base, ...p);
             // Seed canonical repeater columns from the disk buckets, applying the
             // same promote/merge as live ingest. Without this, a node seen at
@@ -108,19 +116,18 @@ export class ChartCache {
             // one bare column PER length whenever its live column has aged out of
             // the RAM window — the read-only resolver maps each unmatched prefix
             // to itself. Shortest-first so a short prefix promotes into the
-            // longer label.
+            // longer label. Twice, as only then all are known that it may be.
             const seedRaw = new Set();
             for (const b of cells.values()) {
                 if (b.rawId && b.rawId !== 'direct' && b.rawId !== 'unknown') seedRaw.add(b.rawId);
             }
-            for (const r of [...seedRaw].sort((a, c) => this.#deps.idPrecision(a) - this.#deps.idPrecision(c))) {
-                this.#deps.seedColumn(r);
-            }
+            const ids = [...seedRaw].sort((a, c) => this.#deps.idPrecision(a) - this.#deps.idPrecision(c));
+            for (const r of [...ids, ...ids]) this.#deps.seedColumn(r);
             const sent = [];
             await this.#model.eachSent(from, nowRef, r =>
                 sent.push({ time: r.time, snr: r.snr, col: this.#deps.resolveCol(r.rawId), label: r.label }));
             this.#sentPoints = sent;
-            this.#sentAt = Date.now();   // live sent points after this are the tail
+            this.#sentKeys = new Set(sent.map(p => p.label + '|' + p.time));
             this.derive();
             this.#deps.afterBaseBuild();
         } catch (e) {
@@ -137,6 +144,7 @@ export class ChartCache {
         if (!z || !this.#model.ready) return;
         const zspan = z.tMax - z.tMin;
         try {
+            await this.#model.flush();   // (or the packets of the last second would be missing)
             const { buckets, width, lo } = await this.#model.bucketObs(z.tMin - zspan, z.tMax + zspan, this.#bucketCount);
             const cells = new Map();
             for (const b of buckets) cells.set(b.rawId + '|' + b.bIdx, b);
@@ -295,9 +303,9 @@ export class ChartCache {
     clear() {
         this.#renderPoints = [];
         this.#sentPoints = [];
+        this.#sentKeys = new Set();
         this.#base = null;
         this.#zoomLayer = null;
-        this.#sentAt = 0;
         clearTimeout(this.#arrTimer); this.#arrTimer = null;
     }
 }

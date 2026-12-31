@@ -49,6 +49,21 @@ test('many repeaters: the whole capture isn\'t read again with every packet', as
     map.clear();
 });
 
+test('another Display window: the outgoing points are read again, although nothing was saved since', async () => {
+    const model = capture(), sent = [{ time: 5, rawId: 'R1' }, { time: 50, rawId: 'R2' }];
+    model.eachSent = async (from, to, cb) => sent.filter(r => r.time >= from).forEach(r => cb({ lat: 0, lon: 0, snr: 3, ...r }));
+    let cutoff = 40, shown = null;
+    const map = new MapCache(model, { targetDots: 100, resolveCol: id => id, displayCutoff: () => cutoff, lastView: () => null,
+        pushPoints() {}, pushSentPoints: p => { shown = p.map(x => x.rawId).join(); } });
+    await map.refresh();
+    assert.equal(shown, 'R2');
+    cutoff = 0;
+    map.dropLayers();
+    await map.refresh();
+    assert.equal(shown, 'R1,R2');
+    map.clear();
+});
+
 test('while the capture can\'t be read, the map keeps what it has', async () => {
     const model = capture();
     let shown = 0;

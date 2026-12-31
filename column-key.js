@@ -96,6 +96,10 @@ export function resolveColumnReadonly(rawId, columns) {
     return matches.find(m => m.includes('/')) ?? matches[0];
 }
 
+// The key of an ambiguous column that may be any of these, each named once. (One
+// of them may be about to take the name of another.)
+export const collisionKeyOf = comps => [...new Set(comps)].sort().join('/');
+
 // Pure mirror of app's findOrCreateColumn DECISION. Operates on a COPY of the
 // column list and returns:
 //   { key, events } — the resolved column key for `rawId`, plus the ordered
@@ -166,7 +170,7 @@ export function resolveColumn(rawId, columns, minPrecOf = () => undefined) {
                     if (!ck.includes('/')) continue;
                     const comps = ck.split('/');
                     if (!comps.includes(existing)) continue;
-                    const newKey = comps.map(c => c === existing ? rawId : c).sort().join('/');
+                    const newKey = collisionKeyOf(comps.map(c => c === existing ? rawId : c));
                     if (newKey !== ck) rename(ck, newKey);
                 }
                 return { key: rawId, events };
@@ -195,11 +199,11 @@ export function resolveColumn(rawId, columns, minPrecOf = () => undefined) {
             return rawPrec > cPrec && idSuffix(rawId, cPrec) === idSuffix(comp, cPrec);
         });
         if (refined) {
-            const newKey = comps.map(c => c === refined ? rawId : c).sort().join('/');
+            const newKey = collisionKeyOf(comps.map(c => c === refined ? rawId : c));
             if (newKey !== ck) { rename(ck, newKey); if (ck === dest) dest = newKey; }
         } else if (rawPrec >= minCompPrec) {
             add(rawId);
-            const newKey = [...comps, rawId].sort().join('/');
+            const newKey = collisionKeyOf([...comps, rawId]);
             if (newKey !== ck) { rename(ck, newKey); if (ck === dest) dest = newKey; }
             isNewSibling = true;
         }

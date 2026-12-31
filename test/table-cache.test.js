@@ -110,12 +110,44 @@ test('recount: packets that have left the Display window don\'t count any more',
     release();
     assert.equal(await counting, false);
     assert.equal(t.hashCount, 6);
+    // A packet that comes in while the disk is being counted isn't lost.
+    const comesIn = id => { model.countHashes = async from => { t.noteIngest(id, 'B', true); return inWindow(from).length; }; };
+    state.cutoff = 4; comesIn('h9');
+    assert.equal(await t.recount(), false);
+    assert.equal(t.hashCount, 6);                    // h4 … h8 on disk, h9
     // With a filter on, the pages are those of the filter.
-    state.msgFilter = 'a';
+    model.countHashes = async from => inWindow(from).length;
+    state.cutoff = 3; state.msgFilter = 'a';
     await t.loadPage(0, true);
     state.cutoff = 7;
     assert.equal(await t.recount(), false);
     assert.deepEqual([t.hashCount, t.filterTotal, t.pageCount], [2, 4, 2]);
+    comesIn('h10');
+    assert.equal(await t.recount(), false);
+    assert.equal(t.hashCount, 3);
+});
+
+test('recount: two at a time (Display and Auto-remove move on together) come to the same number', async () => {
+    let onDisk = 5, waiting = 0, later;
+    const model = stubModel({ hashes: [1, 2, 3, 4, 5].map(t => ({ hash: 'h' + t, firstSeen: t })), obs: new Map() });
+    const { deps } = makeDeps(), pause = () => new Promise(r => setImmediate(r));
+    const t = new TableCache(model, { pageSize: 2, ...deps }), comesIn = id => { waiting++; t.noteIngest(id, 'B', true); };
+    model.flush = async () => { await pause(); onDisk += waiting; waiting = 0; };
+    model.countHashes = async () => { const n = onDisk; if (later) comesIn(later); later = null; await pause(); return n; };
+    await t.loadPage(0);
+    onDisk = 3;
+    const both = [t.recount(), t.recount()];
+    comesIn('h6'); later = 'h7';                     // one is written by the flush, one comes in after it
+    await Promise.all(both);
+    assert.deepEqual([t.hashCount, t.pageCount], [5, 3]);
+});
+
+test('loadPage: a packet that comes in while the page is being read is counted', async () => {
+    const hashes = [3, 2, 1].map(t => ({ hash: 'h' + t, firstSeen: t })), model = stubModel({ hashes });
+    const { deps } = makeDeps(), t = new TableCache(model, { pageSize: 2, ...deps });
+    model.pageHashes = async (offset, limit) => { t.noteIngest('h4', 'A', true); return hashes.slice(offset, offset + limit); };
+    await t.loadPage(0);
+    assert.equal(t.hashCount, 4);
 });
 
 test('narrowKeyChanged fires once per key change', () => {

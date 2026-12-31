@@ -16,11 +16,26 @@ test('msFromSelect: seconds → ms; all/Infinity → unbounded', () => {
 });
 
 test('displayCutoff: finite window → now - span; unbounded → 0 (falsy)', () => {
-    const w = new TimeWindows({ displayMs: 15 * MIN });
+    const w = new TimeWindows({ retentionMs: Infinity, displayMs: 15 * MIN });
     const cutoff = w.displayCutoff();
     assert.ok(Math.abs(cutoff - (Date.now() - 15 * MIN)) < 100);
     w.displayMs = Infinity;
     assert.equal(w.displayCutoff(), 0);
+});
+
+test('displayCutoff: "All" looks as far back as Auto-remove keeps', () => {
+    const w = new TimeWindows({ retentionMs: 60 * MIN, displayMs: Infinity, frozenAt: 100 * MIN });
+    assert.equal(w.displayCutoff(), 40 * MIN);
+    w.displayMs = 15 * MIN;
+    assert.equal(w.displayCutoff(), 85 * MIN);
+    w.displayMs = w.retentionMs = Infinity;
+    assert.equal(w.displayCutoff(), 0);
+    // A packet from when the device's clock was a day ahead: the chart clock
+    // stands there, but the others haven't been deleted.
+    w.frozenAt = Date.now() + 24 * 60 * MIN; w.retentionMs = 60 * MIN;
+    assert.ok(Math.abs(w.displayCutoff() - (Date.now() - 60 * MIN)) < 100);
+    w.displayMs = 15 * MIN;
+    assert.equal(w.displayCutoff(), w.frozenAt - 15 * MIN);
 });
 
 test('now(): frozen clock wins; null means live', () => {

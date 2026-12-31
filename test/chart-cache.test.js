@@ -5,6 +5,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ChartCache } from '../chart-cache.js';
+import { ColumnModel } from '../column-model.js';
+import * as ColumnKey from '../column-key.js';
 
 // A model stub with a write buffer + "disk", mirroring CaptureModel semantics:
 // observations are buffered, flush() moves them to disk, bucketObs scans disk.
@@ -33,17 +35,18 @@ function stubModel({ scanDelayMs = 0 } = {}) {
             }
             return { buckets: [...cells.values()], width, lo };
         },
+        async eachObs(from, to, cb) { for (const o of disk) if (o.time >= from && o.time <= to) cb(o); },
         async eachSent() {},
     };
 }
 
-function makeCache(model) {
+function makeCache(model, deps = {}) {
     return new ChartCache(model, {
         bucketCount: 1500,
         resolveCol: id => id, idPrecision: () => 1,
         displayCutoff: () => 0, displayLifetime: () => Infinity,
         frozenAt: () => null, zoomWindow: () => null,
-        seedColumn: () => {}, onDerived: () => {}, afterBaseBuild: () => {},
+        seedColumn: () => {}, onDerived: () => {}, afterBaseBuild: () => {}, ...deps,
     });
 }
 
@@ -73,6 +76,22 @@ for (const flushMidScan of [false, true]) {
     });
 }
 
+for (const flushMidScan of [false, true]) {
+    test(`packets from the future are in a base built later, once each (timer flush mid-scan: ${flushMidScan})`, async () => {
+        const model = stubModel({ scanDelayMs: 20 }), cache = makeCache(model);
+        model.flushMidScan = flushMidScan;
+        await cache.rebuildBase();
+        ingest(model, cache, Date.now() - 2000);
+        ingest(model, cache, Date.now() + 3600e3);
+        const built = cache.rebuildBase();
+        await new Promise(r => setTimeout(r, 5));
+        ingest(model, cache, Date.now() + 7200e3);
+        ingest(model, cache, Date.now());
+        await built;
+        assert.equal(total(cache), 4);
+    });
+}
+
 test('two overlapping rebuilds still end with every point exactly once', async () => {
     const model = stubModel({ scanDelayMs: 30 });
     const cache = makeCache(model);
@@ -85,4 +104,48 @@ test('two overlapping rebuilds still end with every point exactly once', async (
     ingest(model, cache, Date.now());
     await Promise.all([a, b]);
     assert.equal(total(cache), 3);
+});
+
+test('zooming in: a packet that is still waiting to be saved is in the finer layer, too', async () => {
+    const model = stubModel(), now = Date.now();
+    const cache = makeCache(model, { zoomWindow: () => ({ tMin: now - 20_000, tMax: now + 20_000 }) });
+    await cache.rebuildBase();
+    ingest(model, cache, now - 5000);
+    await cache.rebuildZoomLayer();
+    assert.equal(cache.renderPoints().length, 1);
+});
+
+test('a short id that fits two longer ones is ambiguous, also if only the disk knows them', async () => {
+    const model = stubModel(), columns = new ColumnModel({ displayId: id => id, onRename() {}, onSplit() {} });
+    const cache = makeCache(model, { idPrecision: ColumnKey.idPrecision, seedColumn: id => columns.resolve(id) });
+    for (const rawId of ['5E34', '5E12', '5E']) model.buffer({ time: Date.now() - 5000, rawId });
+    await cache.rebuildBase();
+    assert.deepEqual([...columns.list].sort(), ['5E12', '5E12/5E34', '5E34']);
+});
+
+test('a missing base is built again, once a second at most, also after the clock has been set back', async () => {
+    const cache = makeCache(stubModel()), now = Date.now;
+    const heals = async () => {
+        cache.dropLayers(); cache.ensureBase();
+        await new Promise(r => setTimeout(r, 30));
+        return cache.aggregateRepeaterStats() !== null;
+    };
+    try {
+        Date.now = () => now() + 24 * 3600e3;
+        assert.equal(await heals(), true);
+    } finally { Date.now = now; }
+    assert.equal(await heals(), true);
+    assert.equal(await heals(), false);
+});
+
+test('outgoing points: a point is known by what was read, not by its time', async () => {
+    const model = stubModel(), early = { label: 'Hill (AB)', time: Date.now() - 5000 }, late = { label: 'Hill (AB)', time: Date.now() - 1000 };
+    model.eachSent = async (from, to, cb) => cb({ ...early, rawId: 'AB', snr: 3 });
+    const cache = makeCache(model);
+    assert.equal(cache.hasSent(early), false);
+    await cache.rebuildBase();
+    assert.equal(cache.hasSent(early), true);
+    assert.equal(cache.hasSent(late), false, 'it was still waiting to be saved');
+    cache.clear();
+    assert.equal(cache.hasSent(early), false);
 });

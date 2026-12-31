@@ -20,7 +20,7 @@
 // pubkey), and colForPubKey() maps a full key back to the most specific live
 // column. Unit-tested in test/contacts-directory.test.js.
 
-import * as ColumnKey from './column-key.js?v=2';
+import * as ColumnKey from './column-key.js?v=3';
 
 export class ContactsDirectory {
     #entries = new Map();

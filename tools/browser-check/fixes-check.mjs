@@ -27,6 +27,8 @@ async function openPage(ctx, url) {
     await page.waitForFunction(() => window.__mcApp?.model?.ready, null, { timeout: 15000 });
     return { page, errors, dialogs };
 }
+// For pages whose clock we move (ctx.clock): 60 pictures for every second of it would take long.
+const drawLess = page => page.evaluate(() => { window.requestAnimationFrame = draw => setTimeout(() => draw(performance.now()), 250); });
 async function importCsv(page, file) {
     await (await page.$('input[type=file]')).setInputFiles(file);
     await page.waitForFunction(() => document.getElementById('importCsvBtn')?.textContent.trim() === 'Import CSV'
@@ -38,6 +40,42 @@ const exe = findChromium();
 const srv = await serve(ROOT);
 const base = `http://127.0.0.1:${srv.address().port}/index.html`;
 const browser = await chromium.launch({ executablePath: exe, args: ['--no-sandbox', '--use-gl=swiftshader'] });
+// A page that records packets, with a clock of its own (ctx.clock), and what it shows.
+async function openCapture(settings, route) {
+    const ctx = await browser.newContext({ viewport: { width: 900, height: 1200 } });
+    await ctx.clock.install();
+    await ctx.addInitScript(s => { for (const k in s) localStorage.setItem(k, s[k]); }, { mapSource: 'none', ...settings });
+    if (route) await ctx.route(url => url.hostname !== '127.0.0.1', route);
+    const { page, errors } = await openPage(ctx, base);
+    await page.evaluate(() => {                                // (as while connected)
+        const a = window.__mcApp;
+        a.device = { name: 'x' }; a._collecting = true; a._updatePauseBtn(); a.windows.frozenAt = null;
+        a._myLocation = () => ({ lat: 50.08, lon: 14.42 });
+        document.getElementById('mapWrap').scrollIntoView({ block: 'center' });
+    });
+    await drawLess(page);
+    let n = 0;
+    // Packets that `id` has passed on; an answer of `id` to Discover nodes.
+    const hears = (id, count = 1) => page.evaluate(([id, count, n]) => {
+        const a = window.__mcApp;
+        for (let i = 0; i < count; i++) a._ingestPacket(`w${n}-${i}`, id, 'Flood Advert', '00', 5, -90, {}, null, a._myLocation());
+    }, [id, count, ++n]);
+    const answers = id => page.evaluate(([id, n]) => window.__mcApp.handlePayload(Uint8Array.from([0x8e, 20, 170, 0, 0x92, 16, 1, 2, 3, n, id, 0x22, 0x33, ...Array(29).fill(id)])), [id, ++n]);
+    const pass = async min => { await page.waitForTimeout(300); await ctx.clock.fastForward(min * 60e3); await ctx.clock.runFor(11000); await page.waitForTimeout(700); await ctx.clock.runFor(3000); };
+    // What is on the map, in the charts, in Seen Repeaters and in the packet table; and the numbers.
+    const shown = () => page.evaluate(() => {
+        const a = window.__mcApp, m = a.signalMap, ids = l => [...new Set(l)].map(id => id.includes('/') ? id : id.slice(0, 2)).sort().join('+') || '-', text = id => document.getElementById(id)?.textContent ?? '-';
+        const col = tr => tr.innerText.trim().split(/\s+/)[0];
+        return [ids((m._hitPoints ?? []).map(p => p.col)), ids(a._visibleChartPoints().map(p => p.col)), ids([...document.querySelectorAll('#repTableBody tr')].map(col)),
+            document.querySelectorAll('#msgTableBody tr[id^="row-"]').length, text('totalRepeaters'), text('activeHashes'), text('msgPageInfo')].join(' ');
+    });
+    // Outgoing points on the map and in the chart
+    const stars = () => page.evaluate(() => {
+        const a = window.__mcApp, m = a.signalMap;
+        return m._dotMeshes.filter(x => x.material.map === m._starTex).reduce((s, x) => s + x.geometry.attributes.position.count, 0) + '/' + a._visibleSentSnrPts().length;
+    });
+    return { ctx, page, errors, hears, answers, pass, shown, stars };
+}
 console.log('\nMeshCore Signal Tester — 1.3.2 fix checks\n');
 
 // ---- 1+5: XSS via CSV and a truncated row -------------------------------------
@@ -332,19 +370,21 @@ console.log('\nMeshCore Signal Tester — 1.3.2 fix checks\n');
     const rr = await page.evaluate(() => ({ ...window.__rr, sent: window.__sent.join('|') }));
     check('#20 "reboot" in the repeater console restarts and reconnects', rr.sent.includes('reboot\r\n') && rr.disc === 1 && rr.rc === 1, JSON.stringify(rr));
     // Its neighbor table after a reconnect: by itself, and by the user.
-    const neighbors = (...reconnects) => page.evaluate(async reconnects => {
+    const heard = Date.now() - 40000;
+    const neighbors = (...reconnects) => page.evaluate(async ([reconnects, heard]) => {
+        const ago = () => Math.floor((Date.now() - heard) / 1000);
         const a = window.__mcApp, port = { writable: { getWriter: () => ({ write: async () => {}, releaseLock() {} }) } }, out = [];
         const was = a._ingestPacket; let n = 0; a._ingestPacket = function (...x) { n++; return was.apply(this, x); };
         for (const auto of reconnects) {
             Object.defineProperty(a.reconnect, 'active', { configurable: true, value: auto });
             a.serialPort = port; a.device = { kind: 'serial' }; a.conn.beginAttempt('serial');
             await a._finishRepeaterConnect(port); a._stopRepeaterPolling();
-            n = 0; a._onSerialBytes(new TextEncoder().encode('  -> 5E9F1234:12:40\r\n1A2B3C4D:300:-12\r\n')); out.push(n);
+            n = 0; a._onSerialBytes(new TextEncoder().encode(`  -> 5E9F1234:${ago()}:40\r\n1A2B3C4D:${ago() + 260}:-12\r\n`)); out.push(n);
             a.serialPort = null; a.device = null; a.conn.intendDisconnect(); a.conn.drop();
         }
         delete a.reconnect.active; a._ingestPacket = was;
         return out.join();
-    }, reconnects);
+    }, [reconnects, heard]);
     const seen = await neighbors(false, true, false);
     check('after an automatic reconnect, a repeater\'s known neighbors don\'t count again', seen === '2,0,2', seen);
     await page.evaluate(() => { const a = window.__mcApp; a._stopRepeaterPolling(); a._showRepeaterConsole(false); });
@@ -542,7 +582,7 @@ console.log('\nMeshCore Signal Tester — 1.3.2 fix checks\n');
 // ---- Export is disabled while an import runs -----------------------------------
 {
     const ctx = await browser.newContext();
-    const { page, errors } = await openPage(ctx, base);
+    const { page, errors, dialogs } = await openPage(ctx, base);
     const now = Date.now();
     const rows = []; for (let i = 0; i < 3000; i++) rows.push(`${iso(now - 3600000 + i * 1000)},Flood Advert,ef${String(i).padStart(5, '0')},5E,3,,-90,,,,,`);
     await page.evaluate(() => window.__mcApp.updateStatus('Reconnecting…', 'connecting'));
@@ -580,6 +620,34 @@ console.log('\nMeshCore Signal Tester — 1.3.2 fix checks\n');
     }));
     await page.waitForFunction(() => document.getElementById('exportCsvBtn').textContent === 'Export CSV', null, { timeout: 30000 });
     const st = await page.evaluate(() => ({ atDialog: window.__imp[0], after: document.getElementById('importCsvBtn').disabled }));
+    // While it is being built the radio goes on, and somebody taps the button again.
+    await page.evaluate(() => {
+        const a = window.__mcApp, read = a.model.eachObs;
+        window.__imp = [];
+        a.model.eachObs = async (...x) => { await new Promise(r => setTimeout(r, 600)); return read.apply(a.model, x); };
+    });
+    await page.click('#exportCsvBtn'); await page.waitForTimeout(200);
+    const again = await page.evaluate(() => {
+        const btn = document.getElementById('exportCsvBtn'), out = [btn.textContent, btn.disabled];
+        window.__mcApp._updateStats(); btn.click(); out.push(btn.disabled);
+        window.__mcApp._exportCsv();
+        return out;
+    });
+    await page.waitForTimeout(2500);
+    again.push(...await page.evaluate(() => { delete window.__mcApp.model.eachObs; const btn = document.getElementById('exportCsvBtn'); return [btn.textContent, btn.disabled, window.__imp.length]; }));
+    check('Export can\'t be started twice, also while packets come in', again.join() === 'Exporting…,true,true,Export CSV,false,1', again.join());
+    // The browser may close the database in the middle of it.
+    const asked = dialogs.length;
+    await page.evaluate(() => {
+        const open = IDBDatabase.prototype.transaction;
+        IDBDatabase.prototype.transaction = function (stores, mode) {
+            const tx = open.apply(this, arguments);
+            if (stores === 'hashes' && mode === 'readonly') queueMicrotask(() => tx.abort());
+            return tx;
+        };
+    });
+    await page.click('#exportCsvBtn'); await page.waitForTimeout(1500);
+    check('…nor does an incomplete one pass for complete', /can't be read/.test(dialogs[asked] ?? ''), JSON.stringify(dialogs.slice(asked)));
     check('Import is disabled while the export is being built', whileBuilding === true, String(whileBuilding));
     check('…re-enabled when the save dialog opens, and after a cancel', st.atDialog === false && st.after === false, JSON.stringify(st));
     check('no page errors (export during import)', errors.length === 0, errors.join(' | '));
@@ -644,8 +712,247 @@ console.log('\nMeshCore Signal Tester — 1.3.2 fix checks\n');
         ttl: document.getElementById('ttlSelect').value,
         disk: await window.__mcApp.model.obsSpan(-Infinity, Infinity).then(s => !!s) }));
     check('resumed old session with Auto-remove 1 h is not deleted', st.disk && st.ttl === 'Infinity', JSON.stringify(st));
+    await page.addInitScript(() => {                                // now with that tick just after the database has been opened
+        const wait = setInterval(() => {
+            const a = window.__mcApp, read = a?.model.getKV;
+            if (!read) return;
+            clearInterval(wait);
+            a.model.getKV = async function (k) {
+                if (k === 'contacts') { a.cleanup(); await new Promise(r => setTimeout(r, 1000)); }
+                return read.call(this, k);
+            };
+        }, 1);
+    });
+    const again = async () => {
+        await page.selectOption('#ttlSelect', '3600');
+        await page.reload({ waitUntil: 'load' });
+        await page.waitForFunction(() => window.__mcApp?._startupDone, null, { timeout: 15000 });
+        return page.evaluate(async () => { const a = window.__mcApp; a.cleanup(); await new Promise(r => setTimeout(r, 500)); return a.model.countHashes(); });
+    };
+    let saved = await again();
+    check('…nor if the cleanup runs while it is being loaded', saved === 10, `${saved} of 10`);
+    await page.evaluate(() => {
+        const a = window.__mcApp;
+        a._ingestPacket('tomorrow', '5E', 'Flood Advert', '00', 5, -90, {}, null, { source: 'debug', timestamp: Date.now() + 24 * 3600e3 });
+        return a.model.flush();
+    });
+    saved = await again();
+    check('…nor if one of its packets is from the future (the clock was wrong)', saved === 11, `${saved} of 11`);
     check('no page errors (resume + Auto-remove)', errors.length === 0, errors.join(' | '));
     await ctx.close();
+}
+
+// ---- What the views show as time goes on: Auto-remove --------------------------
+{
+    let v; const got = [];
+    for (const hours of [3, 1]) {                                  // (longer and no longer than what is kept in memory)
+        await v?.ctx.close();
+        v = await openCapture({ ttl: String(hours * 3600), hide: 'all' });
+        await v.hears('A1', 3); await v.answers(0xc3); await v.pass(1); got.splice(0, 9, await v.shown(), await v.stars());
+        await v.pass(20 * hours); await v.hears('B2', 2); await v.pass(1); got.push(await v.shown(), await v.stars());
+        await v.pass(25 * hours); await v.pass(18 * hours); got.push(await v.shown(), await v.stars());   // nothing more is heard
+        check(`Auto-remove ${hours} h: what is old leaves all the views, also with Display = All and no new packets`,
+            got.join(' | ') === 'A1+C3 A1+C3 A1+C3 4 2 4 - | 1/1 | A1+B2+C3 A1+B2+C3 A1+B2+C3 6 3 6 - | 1/1 | B2 B2 B2 2 1 2 - | 0/0', got.join(' | '));
+    }
+    const y = Date.now() - 26 * 3600e3;
+    const imports = async id => {
+        await importCsv(v.page, tmp('views' + id, [HDR, ...[0, 1, 2].map(i => `${iso(y + i * 60000)},Flood Advert,${id}000${i},${id},3,,-90,,50.0${i},14.4,,`)].join('\n')));
+        await v.ctx.clock.runFor(1000);
+        return [await v.page.$eval('#ttlSelect', e => e.value), (await v.shown()).split(' ')[0]].join();
+    };
+    const old = await imports('5E');
+    check('…an import turns it off, and the old packets are on the map at once', old === 'Infinity,5E+B2', old);
+    await v.page.selectOption('#ttlSelect', '3600'); await v.pass(0); await v.page.selectOption('#ttlSelect', 'Infinity');
+    const older = await imports('6F');
+    check('…also after somebody has turned it off', /^Infinity,.*6F/.test(older), older);
+    check('no page errors (Auto-remove)', v.errors.length === 0, v.errors.join(' | '));
+    await v.ctx.close();
+}
+
+// ---- What the views show as time goes on: Stop, map tiles ----------------------
+{
+    let v; const got = [];
+    for (const [hide, before] of [['3600', 130], ['all', 160]]) {
+        v = await openCapture({ ttl: '10800', hide });
+        await v.hears('A1', 30); await v.pass(150); await v.hears('A1', 130); await v.pass(0.3);
+        await v.page.click('#pauseBtn'); await v.pass(0);
+        got.splice(0, 9, await v.shown());
+        for (const min of [40, 200]) { await v.pass(min); got.push(await v.shown()); }         // the first 30 have been deleted; all have
+        check(`Stop (Display ${hide}): what is shown stays, though Auto-remove goes on`, got.join(' | ') === `A1 A1 A1 100 1 ${before} Page 1 / 2 | A1 A1 A1 100 1 130 Page 1 / 2 | A1 A1 A1 100 1 130 -`, got.join(' | '));
+        check('no page errors (Stop)', v.errors.length === 0, v.errors.join(' | '));
+        await v.ctx.close();
+    }
+
+    let online = false, tiles = 0;
+    const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+    v = await openCapture({ mapSource: 'osm' }, r => {
+        if (r.request().resourceType() !== 'image') return r.abort();
+        tiles++;
+        return online ? r.fulfill({ contentType: 'image/png', headers: { 'access-control-allow-origin': '*' }, body: PNG }) : r.abort('internetdisconnected');
+    });
+    await v.hears('A1'); await v.pass(0);
+    const lost = tiles; tiles = 0; online = true;
+    await v.pass(1); const now = tiles; tiles = 0; await v.pass(5);
+    check('map tiles that couldn\'t be loaded are asked for again, until they are there', lost > 0 && now > 0 && now <= lost && tiles === 0, `${lost} failed, then ${now}, then ${tiles}`);
+    check('no page errors (map tiles)', v.errors.length === 0, v.errors.join(' | '));
+    await v.ctx.close();
+}
+
+// ---- What the views show as time goes on: a window that reaches further back ----
+{
+    const pick = (v, id, value) => v.page.selectOption(id, value).then(() => v.pass(0)), none = '- - - 0 0 0 -';
+    let v = await openCapture({ ttl: '43200', hide: 'all' });
+    await v.page.evaluate(async () => {
+        const a = window.__mcApp, now = Date.now(), hear = (i, time) => a._ingestPacket('p' + i, 'A1', 'Flood Advert', '00', 5, -90, {}, null,
+            { timestamp: time, lat: 50 + (i % 20) * 1e-4, lon: 14.4 + Math.floor(i / 20) * 1e-4 });
+        for (let i = 0; i < 300; i++) hear(i, now - 11 * 3600e3 + i * 120e3);
+        for (let i = 300; i < 400; i++) hear(i, now - 600e3 + (i - 300) * 5e3);
+        a._ingestPacket('far', 'A1', 'Flood Advert', '00', 5, -90, {}, null, { timestamp: now - 11 * 3600e3, lat: 51, lon: 15 });
+        await a._refreshWideView();
+    });
+    await v.pass(0);
+    await v.page.evaluate(() => {
+        const a = window.__mcApp, now = Date.now();
+        a.signalMap.onViewChange({ minLat: 50, maxLat: 50.002, minLon: 14.4, maxLon: 14.402 }, 0.1);
+        a._setChartZoom(now - 900e3, now);
+        return a._loadTablePage(2);
+    });
+    await v.pass(0);
+    const view = () => v.page.evaluate(() => [window.__mcApp._visibleChartPoints().length, window.__mcApp.signalMap._histPoints.length, document.getElementById('msgPageInfo').textContent].join());
+    const was = await view(); await pick(v, '#ttlSelect', 'Infinity');
+    const is = await view();
+    check('a longer Auto-remove: map and charts stay zoomed, the table on its page', was === is && /^1\d\d,4\d\d,Page 3 /.test(is), `${was} → ${is}`);
+    await v.page.evaluate(() => { const now = Date.now(); window.__mcApp._setChartZoom(now - 900e3, now - 60e3); });
+    await v.pass(0);
+    await v.page.evaluate(() => window.__mcApp._onStorageBack(false));
+    await v.pass(0);
+    const then = await view();
+    check('…and the charts still show every packet there after a closed storage has been opened again', /^1\d\d,/.test(then), then);
+    await v.ctx.close();
+
+    for (const hide of ['all', '3600']) {
+        v = await openCapture({ ttl: '10800', hide });
+        await v.hears('A1', 3); await v.pass(150); await v.pass(150);
+        const gone = await v.shown();
+        await pick(v, '#ttlSelect', '43200'); if (hide !== 'all') await pick(v, '#hideSelect', 'all');
+        const after = await v.shown();
+        check(`…and a repeater whose packets have been deleted doesn't come back (Display ${hide})`, gone === none && after === none, `${gone} → ${after}`);
+        await v.ctx.close();
+    }
+    v = await openCapture({ ttl: '10800', hide: 'all' });
+    await v.hears('5E34'); await v.pass(150); await v.hears('5E12'); await v.hears('5E'); await v.pass(50);   // 5E34 is deleted
+    await pick(v, '#ttlSelect', '43200');
+    const either = (await v.shown()).split(' ').slice(0, 2).join(' ');
+    check('…nor does what was 5E12 or 5E34 turn into 5E12 then', either === '5E+5E12/5E34 5E+5E12/5E34', either);
+    await v.ctx.close();
+
+    v = await openCapture({ ttl: 'Infinity', hide: '3600' });
+    await v.hears('A1', 3); await v.pass(0);
+    await v.pass(20);
+    const zoom = (from, to) => v.page.evaluate(([from, to]) => {
+        const a = window.__mcApp, now = Date.now();
+        if (from) a._setChartZoom(now - from, now - to);
+        return JSON.stringify(a._chartZoom);
+    }, [from, to]);
+    const set = await zoom(1500e3, 600e3); await v.page.click('#pauseBtn'); await v.pass(0);     // (its second half is empty)
+    const kept = await zoom(); await v.page.click('#pauseBtn');
+    check('Stop doesn\'t move a zoom that shows the last packets anyway', set === kept, `${set} → ${kept}`);
+    const drawn = () => v.page.evaluate(() => {
+        const a = window.__mcApp, w = a._lastChartWindow;
+        return a._visibleChartPoints().filter(p => p.time >= w.tMin && p.time <= w.tMax).length + (a._chartZoom ? ' in the zoomed charts' : '');
+    });
+    await zoom(600e3, 300e3); await v.page.click('#pauseBtn'); await v.pass(0);
+    const empty = await drawn(); await v.page.click('#pauseBtn');
+    check('…but one that shows none at all', empty === '3 in the zoomed charts', empty);
+    await zoom(600e3, 0);
+    await v.pass(90);
+    const silent = await v.shown();
+    await v.page.click('#pauseBtn'); await v.pass(0);
+    const stopped = [await v.shown(), await drawn()].join();
+    check('Stop after a long silence: all the views show the hour before it', silent === none && stopped === 'A1 A1 A1 3 1 3 -,3 in the zoomed charts', `${silent} → ${stopped}`);
+    await v.ctx.close();
+
+    // The clock of the device was a day ahead for a while.
+    const ahead = async settings => {
+        v = await openCapture(settings);
+        const now = await v.page.evaluate(() => Date.now());
+        await v.ctx.clock.setSystemTime(now + 24 * 3600e3); await v.hears('F0'); await v.pass(0);
+        await v.page.evaluate(() => window.__mcApp._loadTablePage(0));
+        await v.ctx.clock.setSystemTime(now + 60e3); await v.hears('A1', 4); await v.pass(1);
+    };
+    await ahead({ ttl: 'Infinity', hide: '3600' });
+    const running = [await v.shown()];
+    await v.page.click('#pauseBtn'); await v.pass(1); await v.page.click('#pauseBtn'); await v.pass(0); running.push(await v.shown());
+    check('a packet from the future: the others are in all the views, also after Stop and Resume', running.every(x => x === 'A1+F0 A1+F0 A1+F0 5 2 5 -'), running.join(' | '));
+    await v.ctx.close();
+    await ahead({ ttl: '10800', hide: 'all' });
+    const got = [];
+    const look = async () => got.push(await v.shown(), await v.page.evaluate(() => { const a = window.__mcApp; return a._visibleChartPoints().every(p => p.time >= a._lastChartWindow.tMin); }));
+    const reload = async () => {
+        await v.page.reload({ waitUntil: 'load' });
+        await v.page.waitForFunction(() => window.__mcApp?._startupDone, null, { polling: 50, timeout: 15000 });
+        await drawLess(v.page); await v.pass(0);
+    };
+    await look();
+    await v.page.click('#pauseBtn'); await v.pass(0); await look();
+    await reload(); await look();
+    check('…and after Stop or a reload, if Display is All,', got.join(' | ') === Array(3).fill('A1+F0 A1+F0 A1+F0 5 2 5 - | true').join(' | '), got.join(' | '));
+    check('no page errors (window that reaches further back)', v.errors.length === 0, v.errors.join(' | '));
+    await v.ctx.close();
+
+    // "5E" is either 5E12 or 5E34, and that one was heard only at the beginning.
+    v = await openCapture({ ttl: 'Infinity', hide: 'all' });
+    const y = Date.now() - 26 * 3600e3, same = [];
+    await importCsv(v.page, tmp('ambiguous', [HDR, ...[[0, '5E34'], [1, '5E12'], [150, '5E12'], [160, '5E'], [170, '5E'], [240, 'A1']].map(([min, id]) =>
+        `${iso(y + min * 60000)},Flood Advert,e${min},${id},3,,-90,,50.0${min},14.4,,`)].join('\n')));
+    await v.page.addInitScript(() => {                                                          // (the map takes its labels first)
+        const wait = setInterval(() => {
+            const m = window.__mcApp?.model, read = m?.bucketObs;
+            if (!read) return;
+            clearInterval(wait);
+            m.bucketObs = async function (...a) { await new Promise(r => setTimeout(r, 1000)); return read.apply(this, a); };
+        }, 1);
+    });
+    const look3 = async () => same.push((await v.shown()).split(' ').slice(0, 3).join(' '));
+    await reload(); await look3();
+    for (const hide of ['10800', '900', 'all']) { await pick(v, '#hideSelect', hide); await look3(); }
+    const labels = ['5E+5E+5E12/5E34+A1', '5E+5E12/5E34+A1', 'A1', '5E+5E+5E12/5E34+A1'].map(x => `${x} ${x} ${x}`);
+    check('an ambiguous repeater has the same label in all the views, whatever Display window is chosen', same.join(' | ') === labels.join(' | '), same.join(' | '));
+    await v.ctx.close();
+    v = await openCapture({ ttl: 'Infinity', hide: 'all' });
+    await v.hears('5E34'); await v.hears('5E12'); await v.pass(80);
+    await pick(v, '#hideSelect', '900'); await v.hears('5E'); await v.pass(0);
+    const late = [await v.shown()];
+    await pick(v, '#hideSelect', 'all'); late.push(await v.shown());
+    check('…also one that is heard while the two are older than the window', late.join(' | ') === '5E12/5E34 5E12/5E34 5E12/5E34 1 1 1 - | 5E+5E+5E12/5E34 5E+5E+5E12/5E34 5E+5E+5E12/5E34 3 3 3 -', late.join(' | '));
+    await v.ctx.close();
+}
+
+// ---- What the views show as time goes on: outgoing signal ----------------------
+{
+    const v = await openCapture({ ttl: 'Infinity', hide: 'all' }), got = [];
+    await v.hears('A1'); await v.pass(5); await v.answers(0xc3); await v.pass(70); await v.hears('A1'); await v.pass(1);
+    got.splice(0, 9, await v.stars());
+    check('outgoing points are shown as long as the Display window says, not for an hour', got[0] === '1/1', got[0]);
+    await v.answers(0xd4);
+    await v.page.evaluate(() => window.__mcApp.mapCache.refresh());                             // (zoomed before the answer is saved)
+    await v.pass(0); got.splice(0, 9, await v.stars());
+    check('…also one that comes just before the map is read again', got[0] === '2/2', got[0]);
+    await v.page.selectOption('#hideSelect', '3600'); await v.pass(0); await v.hears('A1'); await v.pass(0);
+    await v.page.evaluate(() => window.__mcApp.mapCache.refresh()); await v.pass(0); got.splice(0, 9, await v.stars());
+    await v.page.selectOption('#hideSelect', 'all'); await v.pass(0); got.push(await v.stars());
+    check('…and the older ones are back with a longer window', got.join(' | ') === '1/1 | 2/2', got.join(' | '));
+    got.splice(0, 9, await v.shown());
+    await v.page.evaluate(async () => {
+        const a = window.__mcApp, ttl = document.getElementById('ttlSelect'), pick = x => { ttl.value = x; ttl.dispatchEvent(new Event('change')); };
+        a.cleanup = () => {};                                      // (it would really delete them, every 10 s)
+        pick('3600'); await a._refreshWideView(); pick('Infinity');
+        delete a.cleanup;
+    });
+    await v.pass(0); got.push(await v.shown());
+    check('Auto-remove picked by mistake: what hasn\'t been deleted yet is there again', got[0] === got[1] && /C3/.test(got[0]), got.join(' | '));
+    check('no page errors (outgoing points)', v.errors.length === 0, v.errors.join(' | '));
+    await v.ctx.close();
 }
 
 // ---- Saved captures: the question at the start, and a database that goes away ---
@@ -1088,46 +1395,75 @@ console.log('\nMeshCore Signal Tester — 1.3.2 fix checks\n');
     const ctx = await browser.newContext();
     await ctx.clock.install();
     const { page, errors, dialogs } = await openPage(ctx, base);
+    await drawLess(page);
     // The device at the other end of the port: a repeater (after the firmware's
-    // simple_repeater/main.cpp and CommonCLI.cpp), or a companion.
+    // simple_repeater/main.cpp and CommonCLI.cpp; an old one: up to v1.9.1), or a
+    // companion. `ms`: the time it needs to print a line of the log, `cut`: the
+    // line at which that breaks off, `deaf`: a command that doesn't get through,
+    // `stuck`: the port takes nothing any more, `slow`: it gets one character at
+    // a time (STM32 boards), `ok`: firmware before v1.16, which doesn't say what
+    // it has set, `dozes`: it falls asleep before it has answered that.
     await page.evaluate(() => {
         const enc = new TextEncoder(), dec = new TextDecoder();
-        window.__plug = kind => {
-            const d = window.__d = { up: true, logging: false, log: [], got: [], frames: 0, closed: 0 }, queue = [];
-            let read = null, line = '';
+        window.__plug = (kind, set) => {
+            const d = window.__d = { up: true, logging: false, naps: false, log: [], ms: 0, got: [], together: 0, frames: 0, closed: 0, ...set }, queue = [];
+            const old = kind === 'old repeater', repeater = /repeater/.test(kind);
+            let read = null, line = '', input = '', busy = false;
             const send = value => { if (read) { read({ value, done: false }); read = null; } else queue.push(value); };
             d.say = text => send(enc.encode(text + '\r\n'));
             d.hears = n => { for (; n > 0 && d.logging; n--) d.log.push('12:34:56 - 1/6/2026 U: RX, len=22 (type=2, route=D, payload_len=20) SNR=13 RSSI=-5 score=1000 [C7 -> 43]'); };
-            const run = c => {
+            const reply = text => { busy = false; d.say('  -> ' + text); setTimeout(loop, 1); };
+            const print = lines => {
+                if (d.cut && !--d.cut) busy = false;
+                else if (lines.length) { d.say(lines[0]); setTimeout(print, d.ms, lines.slice(1)); }
+                else reply('   EOF');
+            };
+            const run = c => {                                    // (it compares only the beginning)
                 d.got.push(c);
-                if (c === 'log start') { d.logging = true; return '   logging on'; }
-                if (c === 'log stop') { d.logging = false; return '   logging off'; }
-                if (c === 'log erase') { d.log = []; return '   log erased'; }
-                if (c === 'log') { d.log.forEach(d.say); return '   EOF'; }
-                return c === 'ver' ? 'v1.19.0' : c === 'neighbors' ? '-none-' : 'Unknown command';
+                if (c.startsWith('log start')) { d.logging = true; return '   logging on'; }
+                if (c.startsWith('log stop')) { d.logging = false; return '   logging off'; }
+                if (c.startsWith('log erase')) { d.log = []; return '   log erased'; }
+                if (c.startsWith('ver')) { if (d.live) setTimeout(d.say, 100, '12:34:56 - 1/6/2026 U RAW: 1501AB112233445566778899'); return 'v1.19.0'; }
+                if (c.startsWith('powersaving') && !old) {
+                    if (c !== 'powersaving') { d.naps = c === 'powersaving on'; if (d.ok) return 'ok'; }
+                    return d.naps ? 'on' : 'off';
+                }
+                return c.startsWith('neighbors') ? '-none-' : 'Unknown command';
+            };
+            // One pass of its loop: it takes the next command, an old one everything
+            // that has arrived (also after the app has closed the port).
+            const loop = () => {
+                if (busy || !(d.up || d.closed) || !input) return;
+                const end = old && !d.slow ? input.length : input.indexOf('\r') + 1 || input.length;
+                line += input.slice(0, end).replaceAll('\n', ''); input = input.slice(end);
+                if (!line.endsWith('\r')) return;
+                if (/\r[^\r]/.test(line)) d.together++;
+                const c = line.replace(/[^\x20-\x7e]/g, ''); line = '';
+                if (c.startsWith(d.deaf)) { setTimeout(loop, 1); return; }
+                busy = true;
+                if (d.slow) { send(enc.encode(c + '\r')); setTimeout(() => send(enc.encode('\n')), 1); } else d.say(c);
+                if (/^log(?! st| er)/.test(c)) { d.got.push(c); print(d.log); }
+                else if (c === 'powersaving on' && d.dozes) { d.up = false; d.wakes = () => { d.up = true; reply(run(c)); }; }
+                else reply(run(c));
             };
             const receive = bytes => {
                 if (bytes[0] === 0x3c) d.frames++;
                 if (!d.up) return;
-                if (kind !== 'repeater') {
+                if (!repeater) {
                     const f = bytes[3] === 1 ? [5, 1, 22, 22, ...Array(32).fill(7), ...Array(20).fill(0), 8, 8, 0x41] : [1, 1];
                     return send(Uint8Array.from([0x3e, f.length, 0, ...f]));
                 }
-                for (const ch of dec.decode(bytes)) {
-                    if (ch !== '\r') { line += ch; continue; }
-                    const c = line.replace(/[^\x20-\x7e]/g, ''); line = '';
-                    d.say(c); d.say('  -> ' + run(c));
-                }
+                input += dec.decode(bytes); setTimeout(loop, 5);
             };
             window.__mcApp.connectToSerialPort({
                 getInfo: () => ({ wifi: kind === 'WiFi' }), open: async () => {}, close: async () => { d.closed++; d.up = false; }, addEventListener() {}, removeEventListener() {},
                 readable: { getReader: () => ({ read: () => queue.length ? Promise.resolve({ value: queue.shift(), done: false }) : new Promise(r => { read = r; }), releaseLock() {} }) },
-                writable: { getWriter: () => ({ write: async b => { setTimeout(() => receive(b), 5); }, releaseLock() {} }) },
+                writable: { getWriter: () => ({ write: async b => { if (d.stuck) await new Promise(() => {}); setTimeout(() => receive(b), 5); }, releaseLock() {} }) },
             });
         };
     });
     const pass = s => ctx.clock.runFor(s * 1000);
-    const plug = async kind => { await page.evaluate(k => window.__plug(k), kind); await pass(6); };
+    const plug = async (kind, set) => { await page.evaluate(([k, set]) => window.__plug(k, set), [kind, set]); await pass(6); };
     const status = () => page.textContent('#statusText');
     const device = (fn, arg) => page.evaluate(`(${fn})(window.__d, ${JSON.stringify(arg)})`);
     const hears = async n => { const was = +await page.textContent('#totalRx'); await device((d, n) => d.hears(n), n); await pass(6); return +await page.textContent('#totalRx') - was; };
@@ -1157,6 +1493,55 @@ console.log('\nMeshCore Signal Tester — 1.3.2 fix checks\n');
     await device(d => { d.say('12:34:56 - 1/6/2026 U RAW: 1501AB1122334455667788AA'); d.say('12:34:56 - 1/6/2026 U: RX, len=12 (type=5, route=F, payload_len=9) SNR=13 RSSI=-5 score=1000 time=100 hash=1122334455667788'); }); await pass(3);
     check('…so does a build that prints the packets at once, which are taken in', build === 'false,0' && +await page.textContent('#totalRx') === +rx + 1, `${build} | ${rx} → ${await page.textContent('#totalRx')}`);
     await page.click('#disconnectBtn'); await pass(2);
+    await plug('repeater', { live: true });
+    const early = await device(d => [d.logging, d.got.filter(c => c === 'log').length].join());
+    check('…also if the first one comes while the app is connecting', early === 'false,0' && await status() === 'Connected (repeater)', early);
+    await page.click('#disconnectBtn'); await pass(2);
+
+    for (const slow of [false, true]) {
+        await plug('old repeater', { slow });
+        const oldOne = [await status(), await hears(3), await hears(1), await hears(1)];
+        await page.click('#disconnectBtn'); await pass(2); oldOne.push(await device(d => [d.logging, d.log.length, d.together].join()));
+        check(slow ? '…and if there is only a \\r between the echo of the command and the answer, no packet is lost'
+            : 'a repeater with old firmware takes what has arrived for one command: it gets them one at a time',
+            oldOne.join(' | ') === 'Connected (repeater) | 3 | 1 | 1 | false,0,0', oldOne.join(' | '));
+    }
+
+    await plug('repeater'); await device(d => { d.stuck = true; }); await pass(10);
+    await page.click('#disconnectBtn'); await pass(2);
+    const stuck = [await status()]; await plug('repeater'); stuck.push(await status(), await hears(2));
+    check('a port that takes no command any more doesn\'t hold up the next connection', stuck.join() === 'Disconnected,Connected (repeater),2', stuck.join());
+    await page.click('#disconnectBtn'); await pass(2);
+
+    await plug('repeater', { ms: 100 });                          // 40 lines take longer than the time between two polls
+    const once = [await hears(40)];
+    await device(d => { d.ms = 0; d.deaf = 'log erase'; }); once.push(await hears(2), await hears(1));
+    await device(d => { d.deaf = undefined; }); once.push(await hears(1), await device(d => d.log.length));
+    await device(d => { d.cut = 4; }); once.push(await hears(5), await device(d => d.log.length));
+    check('a line of the log counts once, however long it takes and if it breaks off or can\'t be erased', once.join() === '40,2,1,1,0,5,0', once.join());
+    await device(d => { d.ms = 100; d.hears(35); }); await pass(3); await cli('ver');
+    const reply = await page.$eval('#cliLog', e => e.innerText.split('\n').slice(-2).join());
+    check('…and a command typed meanwhile has its turn after that', /^> ver,\s*v1\.19\.0$/.test(reply), reply);
+    await device(d => { d.hears(35); }); await pass(3); await page.click('#disconnectBtn'); await pass(6);
+    const late = await device(d => [d.log.length, d.logging, d.closed].join());
+    check('…as has Disconnect: the log is off, if not erased', late === '35,false,1' && await status() === 'Disconnected', late);
+
+    // With power saving on, an ESP32 board sleeps between the packets and hears nothing.
+    await plug('repeater', { naps: true });
+    const naps = [await page.isVisible('#cliLog >> text=/Power saving is on/')];
+    await device(d => { d.up = false; }); await pass(200); naps.push(await status());
+    await device(d => { d.up = true; }); naps.push(await hears(2));
+    await cli('powersaving off'); await device(d => { d.up = false; }); await pass(100); naps.push(await status());
+    check('a repeater with power saving on may be silent for long', naps.join() === 'true,Connected (repeater),2,Disconnected', naps.join());
+    for (const set of [{}, { ok: true }, { ok: true, dozes: true }]) {
+        await plug('repeater', set);
+        const notes = () => page.evaluate(() => document.getElementById('cliLog').innerText.split('Power saving is on').length), first = await notes();
+        await cli('powersaving on'); await device(d => { d.up = false; }); await pass(200);
+        const out = [await status()];
+        await device(d => { d.up = true; d.wakes?.(); }); await pass(6); out.push(await notes() - first, await hears(2));
+        await cli('powersaving off'); await device(d => { d.up = false; }); await pass(100); out.push(await status());
+        check(`…also if that is typed in the console (${Object.keys(set).join(', ') || 'new firmware'})`, out.join() === 'Connected (repeater),1,2,Disconnected', out.join());
+    }
 
     for (const kind of ['repeater', 'USB companion', 'WiFi']) {
         await plug(kind); await pass(60);
