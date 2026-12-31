@@ -731,6 +731,11 @@ console.log('\nMeshCore Signal Tester — 1.3.2 fix checks\n');
     };
     let saved = await again();
     check('…nor if the cleanup runs while it is being loaded', saved === 10, `${saved} of 10`);
+    await page.selectOption('#hideSelect', 'all');                  // (Auto-remove is off by now)
+    await page.reload({ waitUntil: 'load' });
+    await page.waitForFunction(() => window.__mcApp?._startupDone, null, { timeout: 15000 });
+    const counted = await page.evaluate(() => document.querySelector('#repTableBody tr[data-col="5E"] .rl-num')?.textContent);
+    check('…and Seen Repeaters counts its packets once then', counted === '10', counted);
     await page.evaluate(() => {
         const a = window.__mcApp;
         a._ingestPacket('tomorrow', '5E', 'Flood Advert', '00', 5, -90, {}, null, { source: 'debug', timestamp: Date.now() + 24 * 3600e3 });
@@ -918,6 +923,13 @@ console.log('\nMeshCore Signal Tester — 1.3.2 fix checks\n');
     for (const hide of ['10800', '900', 'all']) { await pick(v, '#hideSelect', hide); await look3(); }
     const labels = ['5E+5E+5E12/5E34+A1', '5E+5E12/5E34+A1', 'A1', '5E+5E+5E12/5E34+A1'].map(x => `${x} ${x} ${x}`);
     check('an ambiguous repeater has the same label in all the views, whatever Display window is chosen', same.join(' | ') === labels.join(' | '), same.join(' | '));
+    await v.ctx.close();
+    v = await openCapture({ ttl: 'Infinity', hide: 'all' });
+    await importCsv(v.page, tmp('counts', [HDR, ...[[0, '5E34'], [1, '5E12'], [2, '5E12'], [200, '5E'], [210, '5E'], [240, 'A1']].map(([min, id]) =>
+        `${iso(y + min * 60000)},Flood Advert,e${min},${id},3,,-90,,50.0${min},14.4,,`)].join('\n')));
+    await reload();
+    const counts = await v.page.evaluate(() => [...document.querySelectorAll('#repTableBody tr')].map(tr => `${tr.dataset.col}:${tr.querySelector('.rl-num').textContent}`).sort().join(' '));
+    check('…and the right number of packets after a reload', counts === '5E12/5E34:2 5E12:2 5E34:1 A1:1', counts);
     await v.ctx.close();
     v = await openCapture({ ttl: 'Infinity', hide: 'all' });
     await v.hears('5E34'); await v.hears('5E12'); await v.pass(80);

@@ -279,7 +279,10 @@ class MeshCoreApp {
             displayLifetime: () => this.windows.displayMs,
             frozenAt:        () => this.windows.frozenAt,
             zoomWindow:      () => this._chartZoom,
-            seedColumn:      rawId => this.columns.resolve(rawId),
+            seedColumn:      rawId => {
+                this._seeding = true;
+                try { this.columns.resolve(rawId); } finally { this._seeding = false; }
+            },
             onDerived:       () => this._scheduleChartRender(),
             // (The map may have taken its labels before the columns were seeded.)
             afterBaseBuild:  () => { this._restoreRepStatsFromBase(); this.mapCache.schedulePush(); },
@@ -6552,7 +6555,7 @@ class MeshCoreApp {
                 if (past && past.max < Date.now() - this.windows.retentionMs) this._disableAutoRemove();
             } catch (_) {}
             this._ageChecked = true;   // (cleanup() has waited for that)
-            await this._replayWindow();
+            try { await this._replayWindow(); } finally { this._replayed = true; }
             this._scheduleChartRender();
             this._renderMsgTable();
             this._renderRepTable();
@@ -6705,6 +6708,10 @@ class MeshCoreApp {
     // last value per metric, like live ingestion); only lastSeen is approximate
     // (≈ the newest bucket's midpoint).
     _restoreRepStatsFromBase() {
+        // Not while a capture is being loaded, or its packets that are kept in
+        // memory would be added to a count they are in already; nor before all the
+        // columns are known. It is called again after that.
+        if (!this._replayed || this._seeding) return;
         // No base yet (e.g. it was dropped and not rebuilt): kick a rebuild so the
         // Seen Repeaters table can be re-seeded from disk once it lands, instead of
         // silently staying empty after the RAM tail ages out.
