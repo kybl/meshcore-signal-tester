@@ -102,6 +102,11 @@ class JsApi(webView: WebView) {
         eval("window.__mcWifiData(${q(base64Value)})")
     }
 
+    /** An answer from somebody in the local network ([NetworkQuery]). */
+    fun networkAnswer(from: String, base64: String) {
+        eval("window.__mcNetworkAnswer && window.__mcNetworkAnswer(${q(from)}, ${q(base64)})")
+    }
+
     /** Report that the WiFi/TCP socket closed unexpectedly. */
     fun wifiClosed() {
         eval("window.__mcWifiClosed()")

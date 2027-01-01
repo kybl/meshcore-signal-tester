@@ -389,7 +389,7 @@ class MainActivity : AppCompatActivity() {
         jsApi = JsApi(webView)
         ble = BleManager(applicationContext, jsApi)
         serial = SerialManager(applicationContext, jsApi)
-        wifi = TcpManager(jsApi)
+        wifi = TcpManager(applicationContext, jsApi)
         location = LocationHelper(applicationContext, jsApi)
 
         configureWebView()

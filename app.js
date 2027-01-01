@@ -12,6 +12,7 @@ import { SelectionModel } from './selection-model.js?v=1';
 import { ColumnModel } from './column-model.js?v=4';
 import { ConnectionState, ReconnectController } from './connection-state.js?v=7';
 import { DevicePosition, GPS_COMMAND, gpsReplyText, gpsNote, isGpsStale } from './device-position.js?v=3';
+import { RADIO_QUESTION, radiosIn } from './radio-finder.js?v=1';
 import { matchRadioPreset, formatRadioConfig, parseApiPresets, setActivePresets, PRESETS_CONFIG_URL } from './radio-presets.js?v=3';
 import { buildCsv, parseCsv } from './csv.js?v=8';
 import { Store } from './storage.js?v=1';
@@ -1478,7 +1479,7 @@ class MeshCoreApp {
         // handled it so the native side knows not to background the app.
         window.__mcHandleBack = () => {
             const wifiModal = document.getElementById('wifiModal');
-            if (wifiModal && !wifiModal.classList.contains('hidden')) { wifiModal.classList.add('hidden'); return true; }
+            if (wifiModal && !wifiModal.classList.contains('hidden')) { this._closeWifiModal(); return true; }
             if (tipEl && tipEl.style.display === 'block') { hideTip(); return true; }
             if (helpModal && !helpModal.classList.contains('hidden')) { closeHelp(); return true; }
             const settings = document.getElementById('mapSettingsPanel');
@@ -2027,7 +2028,7 @@ class MeshCoreApp {
             // Let the browser paint the pressed state before the blocking alert.
             await new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)));
             alert('WiFi connection isn’t available in the browser.\n\n'
-                + 'MeshCore’s WiFi companion firmware speaks raw TCP, and browsers can’t open raw TCP '
+                + 'A MeshCore companion in a WiFi network speaks raw TCP, and browsers can’t open raw TCP '
                 + 'sockets — so connecting over WiFi only works in the Android app, which opens the socket '
                 + 'natively.\n\n'
                 + 'Here in the browser, use Bluetooth or USB instead.\n\n'
@@ -2053,6 +2054,8 @@ class MeshCoreApp {
         }
     }
 
+    // Offers the radios that can be found in the network, and takes the address
+    // of any other. (No field gets the focus: the keyboard would cover the list.)
     _openWifiModal() {
         const modal = document.getElementById('wifiModal');
         if (!modal) return;
@@ -2062,12 +2065,71 @@ class MeshCoreApp {
         if (hostEl) hostEl.value = Store.get('wifiHost', '');
         if (portEl) portEl.value = Store.get('wifiPort', '5000');
         if (errEl)  { errEl.textContent = ''; errEl.classList.add('hidden'); }
+
+        this._stopFinding?.();
+        const list = document.getElementById('wifiFound'), note = document.getElementById('wifiFoundNote');
+        const found = this._wifiFound = new Map();   // address → service
+        list.textContent = '';
+        note.textContent = 'Looking for radios in this network…';
+        const nobody = setTimeout(() => {
+            note.textContent = 'No radio has answered yet. So far only the Heltec V4 with an OLED display and firmware v1.19.0 or newer does, '
+                + 'if it is in the same network as this phone.';
+        }, 5000);
+        const stop = this._findRadios(radio => {
+            const at = `${radio.host}:${radio.port}`;
+            if (found.has(at)) return;   // it answers every few seconds
+            found.set(at, radio.service);
+            clearTimeout(nobody);
+            note.textContent = 'Found in this network. Tap to connect.';
+            const btn = document.createElement('button'), name = document.createElement('b'), about = document.createElement('span');
+            btn.className = 'wifi-radio';
+            name.textContent = radio.name;
+            about.textContent = [at, radio.firmware.split('-')[0]].filter(Boolean).join(' · ');
+            btn.append(name, about);
+            btn.addEventListener('click', () => this._connectWifiAt(radio.host, radio.port, radio.service));
+            list.append(btn);
+        });
+        this._stopFinding = () => { clearTimeout(nobody); stop(); this._stopFinding = null; };
         modal.classList.remove('hidden');
-        setTimeout(() => hostEl?.focus(), 50);
     }
 
     _closeWifiModal() {
+        this._stopFinding?.();
         document.getElementById('wifiModal')?.classList.add('hidden');
+    }
+
+    // Ask the network for radios until the returned function is called, over and
+    // over: a question or an answer may get lost, and a radio that has just been
+    // switched on takes a while to get into the network. onRadio gets every
+    // answer (see radio-finder.js).
+    _findRadios(onRadio) {
+        const ask = () => window.__mcAskNetwork?.(RADIO_QUESTION);
+        const hear = e => { for (const radio of radiosIn(e.detail.packet, e.detail.from)) onRadio(radio); };
+        window.addEventListener('mc-network-answer', hear);
+        const first = [0, 700].map(ms => setTimeout(ask, ms)), again = setInterval(ask, 3000);
+        return () => {
+            window.removeEventListener('mc-network-answer', hear);
+            first.forEach(clearTimeout);
+            clearInterval(again);
+        };
+    }
+
+    // Where a saved radio is now: it may have got another address since then, as
+    // happens in the network of a phone's own hotspot. If it doesn't answer, try
+    // the old one. Who answers from there is taken for that radio, given a new
+    // name, unless it is another one of the saved radios (`taken`: its name).
+    _locateRadio(saved) {
+        const known = this.getSavedDevices().map(d => d.service);
+        return new Promise(resolve => {
+            let there = saved;
+            const done = radio => { clearTimeout(late); stop(); resolve(radio); };
+            const late = setTimeout(() => done(there), 1500);
+            const stop = this._findRadios(radio => {
+                if (radio.service === saved.service) done(radio);
+                else if (radio.host === saved.host && radio.port === saved.port)
+                    there = known.includes(radio.service) ? { taken: radio.name } : radio;
+            });
+        });
     }
 
     _submitWifiModal() {
@@ -2077,19 +2139,24 @@ class MeshCoreApp {
         const fail = (msg) => { if (errEl) { errEl.textContent = msg; errEl.classList.remove('hidden'); } };
         if (!host || !/^[0-9a-zA-Z.\-]+$/.test(host)) { fail('Enter a valid IP address or hostname.'); return; }
         if (!(port >= 1 && port <= 65535)) { fail('Enter a port between 1 and 65535.'); return; }
+        this._connectWifiAt(host, port, this._wifiFound?.get(`${host}:${port}`));
+    }
+
+    // `service`: what the radio is called in the network, if it was found there.
+    _connectWifiAt(host, port, service) {
         Store.set('wifiHost', host);
         Store.set('wifiPort', String(port));
         this._closeWifiModal();
-        this._doWifiConnect(host, port);
+        this._doWifiConnect(host, port, {}, { service });
     }
 
     // Open a WiFi/TCP companion at host:port. Shared by the connect form and by
-    // quick-reconnect of a saved WiFi device.
-    async _doWifiConnect(host, port, opts = {}) {
+    // quick-reconnect of a saved WiFi device. `about`: see saveSerialPort.
+    async _doWifiConnect(host, port, opts, about) {
         try {
             this._beginConnectAttempt('wifi');
             this.updateStatus('Connecting…', 'connecting');
-            const port_ = window.__mcMakeWifiPort(host, port);
+            const port_ = window.__mcMakeWifiPort(host, port, about);
             await this.connectToSerialPort(port_, opts);
         } catch (error) {
             if (!opts.auto) alert('WiFi connection failed: ' + (error.message || error));
@@ -2103,7 +2170,21 @@ class MeshCoreApp {
             if (!opts.auto) alert('This is a saved WiFi device — WiFi connection only works in the Android app.');
             return;
         }
-        await this._doWifiConnect(saved.host, saved.port, opts);
+        let at = saved;
+        if (saved.service) {
+            this._setActiveTransportBtn('wifi', 'Cancel', () => this.disconnect());
+            this.updateStatus('Connecting…', 'connecting');
+            const token = this._serialOpenToken = {};   // see connectToSerialPort
+            at = await this._locateRadio(saved);
+            if (this._serialOpenToken !== token) return;   // canceled
+            this._serialOpenToken = null;
+            if (at.taken) {
+                if (!opts.auto) alert(`${saved.nodeName ?? 'This radio'} doesn't answer, and ${at.taken} has its address now.`);
+                this._resetConnectBtn();
+                return;
+            }
+        }
+        await this._doWifiConnect(at.host, at.port, opts, { service: at.service, savedAs: saved.id });
     }
 
     // opts.auto: an auto-reconnect attempt — no blocking alert() when the
@@ -2186,7 +2267,7 @@ class MeshCoreApp {
             if (!opts.auto) alert('No MeshCore companion answered at that WiFi address.\n\n'
                 + 'Check that:\n'
                 + '• the IP and port are correct,\n'
-                + '• the device runs the WiFi companion firmware,\n'
+                + '• the device there is a MeshCore companion,\n'
                 + '• your phone is on the same WiFi network.');
             this.onDisconnected();
             return;
@@ -3757,22 +3838,31 @@ class MeshCoreApp {
     saveSerialPort(port) {
         let info = {};
         try { info = port.getInfo?.() || {}; } catch (e) {}
-        // WiFi/TCP companion: persisted by host:port so it appears in the Saved
-        // list and can be reconnected with one tap (Android only).
+        // WiFi/TCP companion: saved, too, so that it can be reconnected with one
+        // tap (Android only). One that was found in the network is known by its
+        // name there (`service`), however often its address changes; any other
+        // one is known by its address. `savedAs`: the entry it was called up from.
         if (info.wifi) {
-            const id = `wifi:${info.host}:${info.port}`;
-            const name = `WiFi: ${info.host}:${info.port}`;
-            const devices = this.getSavedDevices();
-            const existing = devices.find(d => d.id === id);
-            if (existing) {
-                existing.name = name; existing.transport = 'wifi';
-                existing.host = info.host; existing.port = info.port;
-            } else {
-                devices.push({ id, name, transport: 'wifi', host: info.host, port: info.port });
-            }
+            const { host, port, service: found, savedAs } = info;
+            const all = this.getSavedDevices();
+            const here = all.filter(d => d.transport === 'wifi' && d.host === host && d.port === port);
+            const entry = all.find(d => d.id === savedAs)   // (may have got a new name)
+                ?? all.find(d => found && d.service === found)
+                // The address was typed in, but it is the radio found there before.
+                ?? here.find(d => !found && d.service && d.nodeName === this._deviceNodeName)
+                ?? here.find(d => !d.service) ?? {};
+            const service = found ?? entry.service;
+            const id = `wifi:${service ?? `${host}:${port}`}`, name = `WiFi: ${host}:${port}`;
+            Object.assign(entry, { id, name, transport: 'wifi', host, port, service });
+            // No second entry for it. (Another radio had the same address once: that one stays.)
+            const devices = all.filter(d => d === entry || (d.id !== id && (d.service || !here.includes(d))));
+            if (!devices.includes(entry)) devices.push(entry);
             Store.set('devices', JSON.stringify(devices));
+            Store.set('wifiHost', host);   // what the form fills in
+            Store.set('wifiPort', String(port));
             this._lastConnectedId = id;   // for auto-reconnect
             this._renderSavedDevices();
+            this._saveNodeName();
             return name;
         }
         const vid = info.usbVendorId;
@@ -3793,6 +3883,7 @@ class MeshCoreApp {
         Store.set('devices', JSON.stringify(devices));
         this._lastConnectedId = id;   // for auto-reconnect
         this._renderSavedDevices();
+        this._saveNodeName();
         return name;
     }
 
@@ -8476,20 +8567,21 @@ class MeshCoreApp {
         if (!n || n === this._deviceNodeName) return;
         this._deviceNodeName = n;
         this._renderConnectedName();
-        // Remember it on the saved non-BT record too, so the Saved button says
-        // "USB: 1A86:7523 (MyNode)" instead of just the port. BLE records keep
-        // their GAP name (already the node's identity, kept fresh by
-        // _refreshBleName). Survives reconnects: saveSerialPort never touches
-        // nodeName.
-        if (this._lastConnectedId) {
-            const devices = this.getSavedDevices();
-            const d = devices.find(x => x.id === this._lastConnectedId);
-            if (d && (d.transport === 'serial' || d.transport === 'wifi') && d.nodeName !== n) {
-                d.nodeName = n;
-                Store.set('devices', JSON.stringify(devices));
-                this._renderSavedDevices();
-            }
-        }
+        // A companion says its name before it is saved: then saveSerialPort does this.
+        if (this._connBaseName) this._saveNodeName();
+    }
+
+    // Remember it on the saved non-BT record too, so the Saved button says
+    // "USB: 1A86:7523 (MyNode)" instead of just the port. BLE records keep
+    // their GAP name (already the node's identity, kept fresh by
+    // _refreshBleName).
+    _saveNodeName() {
+        const devices = this.getSavedDevices();
+        const d = devices.find(x => x.id === this._lastConnectedId);
+        if (!this._deviceNodeName || (d?.transport !== 'serial' && d?.transport !== 'wifi')) return;
+        d.nodeName = this._deviceNodeName;
+        Store.set('devices', JSON.stringify(devices));
+        this._renderSavedDevices();
     }
 
     _renderConnectedName() {

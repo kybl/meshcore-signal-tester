@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>MeshCore Signal Tester</title>
     <link rel="icon" type="image/svg+xml" href="logo.svg">
-    <link rel="stylesheet" href="style.css?v=199">
+    <link rel="stylesheet" href="style.css?v=200">
     <script>try{
         if(localStorage.getItem("theme")==="light")document.documentElement.classList.add("light-theme");
         const _s=localStorage.getItem("uiScale");
@@ -13,7 +13,7 @@
         else if(_s==="large")document.documentElement.classList.add("ui-large");
         else if(_s==="larger")document.documentElement.classList.add("ui-larger");
     }catch(e){}</script>
-    <script src="native-bridge.js?v=18"></script>
+    <script src="native-bridge.js?v=19"></script>
     <script type="importmap">
     { "imports": { "three": "./vendor/three.module.js?v=1" } }
     </script>
@@ -24,7 +24,7 @@
          mismatch silently downloads the file twice. The list is kept in sync
          by test/modulepreload.test.js (run `node --test` after changing any
          import or ?v= cache buster). -->
-    <link rel="modulepreload" href="app.js?v=512">
+    <link rel="modulepreload" href="app.js?v=513">
     <link rel="modulepreload" href="capture-model.js?v=12">
     <link rel="modulepreload" href="chart-cache.js?v=3">
     <link rel="modulepreload" href="chart-zoom.js?v=1">
@@ -40,6 +40,7 @@
     <link rel="modulepreload" href="maplod.js?v=4">
     <link rel="modulepreload" href="packet-store.js?v=29">
     <link rel="modulepreload" href="phone-position.js?v=2">
+    <link rel="modulepreload" href="radio-finder.js?v=1">
     <link rel="modulepreload" href="radio-presets.js?v=3">
     <link rel="modulepreload" href="selection-model.js?v=1">
     <link rel="modulepreload" href="signal3d.js?v=171">
@@ -393,7 +394,11 @@
         <div class="wifi-modal" role="dialog" aria-modal="true" aria-labelledby="wifiModalTitle">
             <button class="wifi-modal-close" id="wifiModalClose" aria-label="Close">✕</button>
             <h3 id="wifiModalTitle">Connect over WiFi</h3>
-            <p class="wifi-modal-sub">Enter the IP address and TCP port of a MeshCore companion running the WiFi firmware.</p>
+            <div class="wifi-found">
+                <p class="wifi-modal-sub" id="wifiFoundNote" aria-live="polite"></p>
+                <div id="wifiFound"></div>
+            </div>
+            <p class="wifi-modal-sub">Or enter the IP address and TCP port of a MeshCore companion with WiFi:</p>
             <label class="wifi-field">IP address
                 <input id="wifiHostInput" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="192.168.x.x">
             </label>
@@ -448,7 +453,7 @@
 
             <div class="help-section-title">Radio tools &amp; console</div>
             <p>With a <b>companion</b> connected, the <b>Radio tools</b> section lets you read and set the <b>TX power</b>, run a <b>Trace</b> to a repeater (the SNR in both directions — how well it hears you and you hear it — or of every hop along a longer path), switch the <b>RX gain</b> (boosted receive gain, and an external LNA on boards that have one; firmware v1.18.0+) and <b>restart</b> the device — the app reconnects by itself once it is back, or, over Bluetooth in a browser, asks you to connect again. Keep the RX gain the same when comparing measurements: it directly changes the RSSI and SNR you see.</p>
-            <p>A <b>console</b> section lets you type device commands and see the replies: always for a <b>repeater</b> on USB (its text CLI), and for a companion with firmware v1.18.0 or newer (e.g. <code>get radio.rxgain</code>, <code>get tx</code>). Commands that would stop the capture, or restart or erase the device, ask for confirmation first.</p>
+            <p>A <b>console</b> section lets you type device commands and see the replies: always for a <b>repeater</b> on USB (its text CLI), and for a companion with firmware v1.18.0 or newer (e.g. <code>get radio.rxgain</code>, <code>get tx</code>). Commands that would stop the capture, or restart or erase the device, ask for confirmation first. A radio with WiFi gets into your network with <code>set wifi.ssid …</code>, <code>set wifi.pwd …</code> and <code>reboot</code>; <code>get wifi.ip</code> then tells its address.</p>
 
             <div class="help-section-title">Key concepts</div>
             <div class="help-dl">
@@ -493,7 +498,7 @@
             <p>How much a repeater can report depends on its firmware. <b>Stock</b> builds expose only the packet log and neighbour table, so forwarded packets can't be tied to a specific last hop — they show as <b>direct</b> / <b>unknown</b>, and per-node signal comes only from the neighbour table (SNR, no RSSI). The repeater writes that log into its flash memory, so click <b>Disconnect</b> before you unplug it: that turns the log off again. If somebody has turned the repeater's <b>power saving</b> on, turn it off while you measure (type <code>powersaving off</code> in the <b>Repeater console</b>): an ESP32 repeater otherwise sleeps between packets and hardly hears the app, so they come in late, with the time and position of that later moment. A <b>MESH_PACKET_LOGGING</b> build streams raw packets the app decodes for the real last-hop ID with both SNR and RSSI, like a companion — the build to use for a measurement node. Full details are in the project README.</p>
 
             <div class="help-section-title">Android app</div>
-            <p>A native Android wrapper is available for field use. It packages this web app into an APK so it works fully offline — no browser needed. It also adds a <b>Connect WiFi</b> option — a raw TCP link to a companion running the WiFi firmware — which a browser can't do. The radio link (Bluetooth, USB or WiFi) and the GPS work run in a native foreground service, so <b>data collection keeps going with the screen off or the app in the background</b> — you can drop the phone in your pocket and keep mapping signal as you move. A plain browser tab would suspend and stop collecting once the screen turns off, which is exactly what this avoids.</p>
+            <p>A native Android wrapper is available for field use. It packages this web app into an APK so it works fully offline — no browser needed. It also adds a <b>Connect WiFi</b> option — a raw TCP link to a companion in your WiFi network — which a browser can't do. It lists the radios it finds there: so far the Heltec V4 with an OLED display and firmware v1.19.0 or newer, which the app also finds again when its address has changed. For any other radio, enter the IP address. The radio link (Bluetooth, USB or WiFi) and the GPS work run in a native foreground service, so <b>data collection keeps going with the screen off or the app in the background</b> — you can drop the phone in your pocket and keep mapping signal as you move. A plain browser tab would suspend and stop collecting once the screen turns off, which is exactly what this avoids.</p>
             <p>The <b>Keep screen on</b> toggle is a separate convenience for when you do want the display to stay lit — e.g. to watch packets arrive live while walking. It only affects the screen, not collection.</p>
             <p>Source code and APK releases: <a href="https://github.com/kybl/meshcore-signal-tester" target="_blank" rel="noopener">github.com/kybl/meshcore-signal-tester</a></p>
 
@@ -534,6 +539,6 @@
         </div>
     </div>
 
-    <script type="module" src="app.js?v=512"></script>
+    <script type="module" src="app.js?v=513"></script>
 </body>
 </html>

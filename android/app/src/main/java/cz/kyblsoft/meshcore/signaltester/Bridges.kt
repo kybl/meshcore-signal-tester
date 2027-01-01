@@ -158,6 +158,12 @@ class WifiBridge(private val activity: MainActivity) {
     fun close() {
         activity.wifi.close()
     }
+
+    /** Ask everybody in the local network, to find radios there. */
+    @JavascriptInterface
+    fun ask(base64: String) {
+        NetworkQuery.ask(base64, activity.jsApi)
+    }
 }
 
 /**

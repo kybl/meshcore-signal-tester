@@ -1,7 +1,11 @@
 package cz.kyblsoft.meshcore.signaltester
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
 import android.util.Base64
 import java.io.OutputStream
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.Executors
@@ -19,7 +23,7 @@ import java.util.concurrent.Executors
  * Reads run on a dedicated reader thread; writes run on a single-thread executor
  * so the WebView binder thread never blocks on socket I/O.
  */
-class TcpManager(private val js: JsApi) {
+class TcpManager(private val context: Context, private val js: JsApi) {
 
     private val ioExecutor = Executors.newSingleThreadExecutor()
 
@@ -40,7 +44,9 @@ class TcpManager(private val js: JsApi) {
         synchronized(this) { connecting = s }
         val t = Thread {
             try {
-                s.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+                val address = InetSocketAddress(host, port)
+                try { address.address?.let(::sideNetwork)?.bindSocket(s) } catch (_: Exception) {}   // (a VPN may forbid it)
+                s.connect(address, CONNECT_TIMEOUT_MS)
                 s.tcpNoDelay = true
                 // Let the OS probe an idle link, so a radio that vanished
                 // without closing TCP (power loss, out of range) is noticed at
@@ -92,6 +98,17 @@ class TcpManager(private val js: JsApi) {
         }
         t.isDaemon = true
         t.start()
+    }
+
+    /**
+     * The network the radio is in, if Android wouldn't look for it there: while
+     * mobile data is on, that is where everything goes if the WiFi has no
+     * internet, as is the case with a router one takes along.
+     */
+    private fun sideNetwork(radio: InetAddress): Network? {
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        fun Network?.reaches() = cm.getLinkProperties(this)?.routes.orEmpty().any { !it.isDefaultRoute && it.matches(radio) }
+        return if (cm.activeNetwork.reaches()) null else cm.allNetworks.firstOrNull { it.reaches() }
     }
 
     fun write(reqId: String, base64: String) {

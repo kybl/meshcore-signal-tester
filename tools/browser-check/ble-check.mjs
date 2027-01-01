@@ -253,6 +253,18 @@ async function webBluetooth({ browser, ctx, page, radio, nearby }) {
     };
 }
 
+// What a radio answers when the network is asked for radios (multicast DNS): an
+// offer of the service, and a few words about itself. The unit test has the
+// real layout; here every name is written out.
+function announcement({ name, port = 5000, service = 'meshcore_' + name.replace(/[^\w-]/g, '') }) {
+    const u16 = n => [n >> 8, n & 255], label = s => [text(s).length, ...text(s)];
+    const owner = [service, '_meshcore', '_tcp', 'local'].flatMap(label).concat(0);
+    const record = (kind, content) => [...owner, ...u16(kind), 0x80, 1, 0, 0, 0, 120, ...u16(content.length), ...content];
+    return Buffer.from([0, 0, 0x84, 0, 0, 0, 0, 2, 0, 0, 0, 0,
+        ...record(33, [0, 0, 0, 0, ...u16(port), ...label(service), ...label('local'), 0]),
+        ...record(16, ['node-name=' + name, 'firmware-version=v1.19.0-1a2b3c4'].flatMap(label))]).toString('base64');
+}
+
 // The Android app: the page's navigator.bluetooth is our native-bridge.js. This
 // stands in for what is behind it, BleManager.kt. (The browser's own Web
 // Bluetooth, which Android's WebView lacks, must not get in the way.)
@@ -305,8 +317,22 @@ async function androidApp({ page, radio }) {
                 if (ack) await on.over;
             } else if (ack || !radio.dropsUnacked) radio.answer(data, send);
         }),
-        // The same radio on WiFi, behind TcpManager.kt
-        tcpOpen: async id => { tcp = true; await page.evaluate(() => { window.__capturing = true; }); await done(id); },
+        // The same radio on WiFi, behind TcpManager.kt. radio.lan: who is in the
+        // network, where, and heard (the others don't answer; see NetworkQuery.kt).
+        // `node`: what it calls itself once it is connected.
+        async tcpOpen(id, host, port) {
+            const there = radio.lan?.find(r => r.host === host && (r.port ?? 5000) === port);
+            if (radio.lan && !there) { await sleep(300); return fail(id, 'NetworkError', `Couldn't reach ${host}:${port}`); }
+            if (there?.node) radio.name = there.node;
+            tcp = `${host}:${port}`;
+            await page.evaluate(() => { window.__capturing = true; });
+            await done(id);
+        },
+        async ask() {
+            radio.log.push({ t: Date.now(), op: 'ask', data: Buffer.alloc(0) });
+            await sleep(60);
+            for (const r of radio.lan ?? []) if (!r.silent) await js('__mcNetworkAnswer', r.host, announcement(r));
+        },
         tcpWrite: async (id, b64) => {
             await done(id);
             for (const f of radio.replies(Buffer.from(b64, 'base64').subarray(3))) {
@@ -322,7 +348,7 @@ async function androidApp({ page, radio }) {
             if (name === 'disconnect') window.__linked = false;
             window.__native(name, ...args);
         };
-        window.AndroidWifi = { open: id => window.__native('tcpOpen', id), write: (id, b64) => window.__native('tcpWrite', id, b64), close: () => window.__native('tcpClose') };
+        window.AndroidWifi = { open: (...args) => window.__native('tcpOpen', ...args), ask: () => window.__native('ask'), write: (id, b64) => window.__native('tcpWrite', id, b64), close: () => window.__native('tcpClose') };
         // The service that keeps the app alive in the background, with its
         // notification, and whether the app is on the screen.
         window.__onScreen ??= true;
@@ -331,6 +357,7 @@ async function androidApp({ page, radio }) {
     return {
         send,
         wifi: () => tcp,
+        async dropWifi() { tcp = false; await js('__mcWifiClosed'); },
         // While a capture runs, the WebView doesn't learn that the screen is
         // off: only the page is told (PageFrame.kt).
         screen: on => page.evaluate(on => { window.__onScreen = on; window.__mcPageShown?.(on); }, on),
@@ -364,6 +391,7 @@ async function world(radio, fn, { source = null, nearby = [], android = false } 
             offered: air.offered,
             drop: air.drop,
             wifi: air.wifi,
+            dropWifi: air.dropWifi,
             screen: air.screen,
             async open(query = '') {
                 await page.goto(base + query, { waitUntil: 'load' });
@@ -915,6 +943,200 @@ const scenarios = {
                     `${asked}, ${ok}, ${still}, WiFi ${w.wifi()}, ${more}× Bluetooth`);
                 check('…and Disconnect ends it', await ends(), `${await w.status()}, WiFi ${w.wifi()}`);
             }
+            check('no errors', !w.errors.length && !w.dialogs.length, [...w.errors, ...w.dialogs].join(' | '));
+        }, { android: true });
+    },
+
+    async 'the Android app: saved radios in the WiFi network trade their addresses'(check) {
+        const at = (name, end, silent) => ({ name, node: name, host: '192.168.4.' + end, silent });
+        const radio = new Radio();
+        radio.lan = [at('Hill', 2)];
+        await world(radio, async w => {
+            const on = (fn, ...args) => w.page.evaluate(fn, ...args);
+            const open = () => w.page.click('#connectWifiBtn', { timeout: 3000 });
+            const top = () => on(() => Math.round(document.querySelector('.wifi-radio').getBoundingClientRect().top));
+            const pick = name => w.page.click(`.wifi-radio:has-text("${name}")`, { timeout: 5000 });
+            const tap = name => w.page.click(`.saved-btn:has-text("(${name})")`, { timeout: 3000 });
+            const saved = () => on(() => [...document.querySelectorAll('.saved-btn')].map(b => b.textContent.replace(/WiFi: 192.168.4.|:5000/g, '')).sort().join());
+            const where = async () => await w.connected() ? w.wifi()?.replace(/192.168.4.|:5000/g, '') : await w.status();
+            const dialogs = () => w.dialogs.splice(0).join(' | ');
+
+            await open();
+            await w.page.waitForSelector('.wifi-radio', { timeout: 4000 });
+            const before = await top();
+            radio.lan = [at('Hill', 2), at('Home', 3)];
+            await sleep(5300);
+            const note = await w.page.textContent('#wifiFoundNote');
+            check('the list grows downwards, and the note above it stays true', before === await top() && /Tap to connect/.test(note), `${before} → ${await top()}, ${note}`);
+            await pick('Hill'); await w.connected(); await w.disconnect();
+            await open(); await pick('Home'); await w.connected(); await w.disconnect();
+            check('two radios are saved', await saved() === '2 (Hill),3 (Home)', await saved());
+
+            // Connect with the address that is already filled in, before the radio has answered
+            radio.lan = [at('Hill', 2), at('Home', 3, true)];
+            await open();
+            const filled = await w.page.inputValue('#wifiHostInput');
+            await w.page.click('#wifiModalConnect', { timeout: 3000 });
+            await w.connected(); await w.disconnect();
+            radio.lan = [at('Hill', 2), at('Home', 9)];
+            await tap('Home');
+            let got = await where();
+            check('a radio connected by the address filled in is found again at a new one', filled === '192.168.4.3' && got === '9' && await saved() === '2 (Hill),9 (Home)', `${filled}, ${got}, ${await saved()}`);
+            await w.disconnect();
+            await open();
+            check('…which the form fills in from then on', await w.page.inputValue('#wifiHostInput') === '192.168.4.9');
+            await w.page.click('#wifiModalCancel', { timeout: 3000 });
+
+            // Today only Home is on, and has the address that Hill had.
+            radio.lan = [at('Home', 2)];
+            await tap('Home');
+            got = await where();
+            check('a radio that has got the address of another one: both stay saved', got === '2' && await saved() === '2 (Hill),2 (Home)', `${got}, ${await saved()}`);
+            await w.disconnect();
+            dialogs();
+            await tap('Hill');
+            await sleep(2500);
+            got = [await w.status(), !!w.wifi(), dialogs()].join();
+            check("the other one isn't connected in its place", got === "Disconnected,false,Hill doesn't answer, and Home has its address now.", got);
+            await w.page.click('.saved-device:has-text("(Home)") .forget-btn', { timeout: 3000 });
+            await open(); await pick('Home');
+            got = await where();
+            check('…nor does it replace the other one when it is picked from the list', got === '2' && await saved() === '2 (Hill),2 (Home)', `${got}, ${await saved()}`);
+            await w.disconnect();
+
+            // The same while the automatic reconnect is at work
+            radio.lan = [at('Hill', 2)];
+            await tap('Hill');
+            await w.connected(); await w.settled();
+            await on(() => { window.__mcApp._autoReconnect = true; });
+            radio.lan = [at('Home', 2)];
+            await w.dropWifi();
+            await w.says('Reconnecting…');
+            await sleep(6000);
+            const meanwhile = `${await w.status()}, ${!!w.wifi()}`;
+            radio.lan = [at('Hill', 7), at('Home', 2)];
+            check('the automatic reconnect waits for its own radio', meanwhile === 'Reconnecting…, false' && await w.connected(12000) && /\.7:/.test(w.wifi()), `${meanwhile}; ${await w.status()}, ${w.wifi()}`);
+            check('…in silence', !dialogs() && await saved() === '2 (Home),7 (Hill)', await saved());
+            await on(() => { window.__mcApp._autoReconnect = false; });
+            await w.disconnect();
+
+            // An entry with an address only, as the app saved them before
+            await on(() => { localStorage.setItem('devices', JSON.stringify([{ id: 'wifi:192.168.4.3:5000', name: 'WiFi: 192.168.4.3:5000', transport: 'wifi', host: '192.168.4.3', port: 5000, nodeName: 'Home' }])); window.__mcApp._renderSavedDevices(); });
+            radio.lan = [at('Home', 3)];
+            await tap('Home');
+            const old = [await where(), await saved()].join();
+            await w.disconnect();
+            await open(); await pick('Home'); await w.connected(); await w.disconnect();
+            radio.lan = [at('Home', 4)];
+            await tap('Home');
+            got = [old, await where(), await saved()].join();
+            check('an entry with an address only works as before, until the radio is found in the network', got === '3,3 (Home),4,4 (Home)', got);
+            check('no errors', !w.errors.length && !w.dialogs.length, [...w.errors, ...w.dialogs].join(' | '));
+        }, { android: true });
+    },
+
+    async 'the Android app: radios in the WiFi network'(check) {
+        const HILL = { name: 'Kýbl <b>V4</b>', host: '192.168.1.37' }, HOME = { name: 'Home', host: '192.168.1.40', port: 5001 };
+        const radio = new Radio();
+        radio.lan = [HILL];
+        await world(radio, async w => {
+            const on = (fn, ...args) => w.page.evaluate(fn, ...args);
+            const open = () => w.page.click('#connectWifiBtn', { timeout: 3000 });
+            const list = () => on(() => [...document.querySelectorAll('#wifiFound .wifi-radio')].map(b => [...b.children].map(c => c.textContent).join(' | ')));
+            const note = () => w.page.textContent('#wifiFoundNote');
+            const saved = () => on(() => [...document.querySelectorAll('.saved-btn')].map(b => b.textContent).join());
+            const quick = () => w.page.click('.saved-btn', { timeout: 3000 });
+            const asks = () => radio.count('ask');
+
+            await open();
+            const first = await note();
+            await sleep(400);
+            const one = await list();
+            radio.lan = [HILL, HOME];
+            await sleep(3200);
+            check('the form lists the radios that answer, each once, and those that come later',
+                first === 'Looking for radios in this network…' && one.length === 1
+                && (await list()).join() === 'Kýbl <b>V4</b> | 192.168.1.37:5000 · v1.19.0,Home | 192.168.1.40:5001 · v1.19.0'
+                && asks() >= 3, `${first}; ${one}; ${await list()}; asked ${asks()}×`);
+            check('…without calling up the keyboard', !await on(() => document.activeElement?.matches('input')));
+            await w.page.click('.wifi-radio >> nth=1', { timeout: 3000 });
+            const ok = await w.connected(), n = asks();
+            check('a tap connects to it, and the form closes', ok && w.wifi() === '192.168.1.40:5001' && !await w.page.isVisible('#wifiModal'), `${await w.status()}, ${w.wifi()}`);
+            await sleep(3500);
+            check('…and the search ends', asks() === n, `asked ${asks() - n}× more`);
+            await w.disconnect();
+
+            // The router gives it another address.
+            HOME.host = '192.168.1.55';
+            await quick();
+            check('a saved radio is found again at its new address', await w.connected() && w.wifi() === '192.168.1.55:5001', `${await w.status()}, ${w.wifi()}`);
+            check('…and stays one entry', !/,/.test(await saved()), await saved());
+            // …and once more, while it is connected.
+            await w.settled();
+            await on(() => { window.__mcApp._autoReconnect = true; });
+            HOME.host = '192.168.1.56';
+            await w.dropWifi();
+            const lost = await w.says('Reconnecting…');
+            check('…also by the automatic reconnect', lost && await w.connected(9000) && w.wifi() === '192.168.1.56:5001', `${lost}, ${await w.status()}, ${w.wifi()}`);
+            await on(() => { window.__mcApp._autoReconnect = false; });
+            await w.disconnect();
+
+            // The node is given another name, then the address changes.
+            HOME.name = 'Home2';
+            await quick();
+            const same = await w.connected() && w.wifi() === '192.168.1.56:5001';
+            await w.disconnect();
+            HOME.host = '192.168.1.57';
+            await quick();
+            check('a renamed radio stays the same one', same && await w.connected() && w.wifi() === '192.168.1.57:5001' && !/,/.test(await saved()), `${same}, ${await w.status()}, ${w.wifi()}, ${await saved()}`);
+            await w.disconnect();
+
+            // It can't be heard, as in networks that keep such questions from getting through.
+            HOME.silent = true;
+            await quick();
+            check('one that doesn\'t answer is looked for where it was', await w.connected() && w.wifi() === '192.168.1.57:5001', `${await w.status()}, ${w.wifi()}`);
+            await w.disconnect();
+            // The button cancels the search, and then connects again.
+            const button = () => w.page.click('#connectWifiBtn', { timeout: 3000 });
+            const idle = async () => { await sleep(2500); return !w.wifi() && await w.status() === 'Disconnected' && !await on(() => window.__capturing); };
+            let k = asks();
+            await quick();
+            await sleep(300);
+            await button();
+            check('the search can be canceled', asks() > k && await idle(), `asked ${asks() - k}×, ${await w.status()}, ${w.wifi()}`);
+
+            // Android's Back
+            await open();
+            await sleep(1000);
+            const handled = await on(() => window.__mcHandleBack());
+            const m = asks();
+            await sleep(3500);
+            check('Back closes the form and ends the search', handled && !await w.page.isVisible('#wifiModal') && asks() === m, `${handled}, asked ${asks() - m}× more`);
+
+            radio.lan = [];
+            await open();
+            const old = await list();
+            await sleep(5500);
+            check('nobody answers: the form says which radios would', !old.length && /only the Heltec V4 with an OLED display and firmware v1\.19\.0 or newer/.test(await note()), `${old}; ${await note()}`);
+            radio.lan = [{ name: 'Late', host: '192.168.1.60' }];
+            await w.page.waitForSelector('.wifi-radio', { timeout: 4000 });
+            check('…until one does', /Tap to connect/.test(await note()), await note());
+            radio.name = 'Late one';
+            await w.page.click('.wifi-radio', { timeout: 3000 });
+            await w.connected();
+            check('each saved radio has its own name', await saved() === 'WiFi: 192.168.1.57:5001 (MeshCore-test),WiFi: 192.168.1.60:5000 (Late one)', await saved());
+
+            // The link is lost, and the user cancels the reconnect while it looks for the radio.
+            await w.settled();
+            await on(() => { window.__mcApp._autoReconnect = true; });
+            radio.lan[0].silent = true;
+            k = asks();
+            await w.dropWifi();
+            while (asks() === k) await sleep(50);
+            await button();
+            check('…also when it is the automatic reconnect that searches', await idle(), `${await w.status()}, ${w.wifi()}`);
+            await button();
+            check('…and the form can be opened again', await w.page.isVisible('#wifiModal'));
             check('no errors', !w.errors.length && !w.dialogs.length, [...w.errors, ...w.dialogs].join(' | '));
         }, { android: true });
     },

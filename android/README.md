@@ -19,8 +19,10 @@ just show the page. Instead:
   source module in [`usbSerialForAndroid/`](usbSerialForAndroid/README.md) and
   built from source (no JitPack), so the whole app builds purely from source.
 - **Native WiFi** (`TcpManager.kt`) opens a raw TCP socket to a companion
-  running the WiFi firmware (the same `0x3c`/`0x3e` framing as USB serial) —
-  something a browser can't do, since there is no raw-socket web API.
+  in the network (the same `0x3c`/`0x3e` framing as USB serial) — something a
+  browser can't do, since there is no raw-socket web API. `NetworkQuery.kt`
+  asks the network for radios (multicast DNS), so that they needn't be looked
+  up by address.
 - **Native GPS** (`LocationHelper.kt`) streams fixes from the framework
   `LocationManager` (no Google Play Services needed).
 - A **foreground service** (`MeshcoreService.kt`) holds a partial wake lock and

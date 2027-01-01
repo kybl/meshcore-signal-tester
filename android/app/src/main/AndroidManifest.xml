@@ -2,8 +2,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- Map tiles when online -->
+    <!-- Map tiles when online; WiFi radios -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- To reach a radio in a WiFi that has no internet (see TcpManager) -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- CSV export on Android 8–9 (API 26–28); not needed on API 29+ -->
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />

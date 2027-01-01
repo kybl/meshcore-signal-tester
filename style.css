@@ -1580,9 +1580,9 @@ header .help-icon.active {
     background: rgba(0, 0, 0, 0.5);
     z-index: 2100;
     display: flex;
-    align-items: center;
+    align-items: flex-start;   /* the list grows: what is there already must not move under the finger */
     justify-content: center;
-    padding: 16px;
+    padding: calc(16px + var(--inset-top)) 16px calc(16px + var(--inset-bottom));
     box-sizing: border-box;
 }
 .wifi-modal {
@@ -1590,6 +1590,8 @@ header .help-icon.active {
     color: #333;
     border-radius: 12px;
     max-width: 360px;
+    max-height: 100%;
+    overflow-y: auto;
     width: 100%;
     padding: 22px 20px 20px;
     position: relative;
@@ -1598,6 +1600,18 @@ header .help-icon.active {
 }
 .wifi-modal h3 { margin: 0 0 6px; font-size: 17px; }
 .wifi-modal-sub { margin: 0 0 16px; color: #666; line-height: 1.5; }
+/* Radios found in the network. As high as the first one, or the longest note:
+   what is below shouldn't move while the user is about to tap it. */
+.wifi-found { min-height: 88px; }
+.wifi-found .wifi-modal-sub { margin-bottom: 8px; }
+.wifi-radio {
+    display: flex; flex-direction: column; gap: 2px; width: 100%;
+    margin-bottom: 8px; padding: 8px 11px; text-align: left; font-size: 14px;
+    background: #f2f6fc; color: #222; border: 1px solid #4a90d9; border-radius: 8px;
+    overflow-wrap: anywhere; cursor: pointer;
+}
+.wifi-radio:hover, .wifi-radio:focus-visible { background: #dfeafa; }
+.wifi-radio span { color: #555; font-size: 12px; }
 .wifi-modal-close {
     position: absolute; top: 12px; right: 14px;
     background: none; border: none; font-size: 18px; line-height: 1;

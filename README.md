@@ -9,7 +9,7 @@ Web application for real-time monitoring of mesh traffic from a MeshCore **compa
 
 ## Features
 
-- **Connection** — connects to a MeshCore companion device over **Bluetooth** (Web Bluetooth) or **USB serial** (Web Serial); previously used devices appear as one-click reconnect buttons (USB ports are labelled by vendor/product id, since serial ports expose no name). The **Android app** adds a **WiFi** option — a raw TCP link to a companion running the WiFi firmware (same frame protocol as USB serial) — which browsers can't provide; you enter the device's IP and port, and the connection is saved for one-click reconnect too
+- **Connection** — connects to a MeshCore companion device over **Bluetooth** (Web Bluetooth) or **USB serial** (Web Serial); previously used devices appear as one-click reconnect buttons (USB ports are labelled by vendor/product id, since serial ports expose no name). The **Android app** adds a **WiFi** option — a raw TCP link to a companion in your network (same frame protocol as USB serial) — which browsers can't provide; it lists the radios it finds there (so far the Heltec V4 with an OLED display and firmware v1.19.0+), for others you enter the IP address and port, and the connection is saved for one-click reconnect too
 - **Repeater support (USB)** — also connects to a MeshCore repeater, which exposes a plain-text CLI instead of the binary protocol; the device type (companion vs repeater) is auto-detected on connect. On stock firmware the app polls the packet log and neighbour table; on a `MESH_PACKET_LOGGING` build it decodes the live raw packet stream for full per-packet detail. See [Device detection](#device-detection)
 - **Packet grouping** — groups every reception by message, so you can see at a glance which repeaters forwarded the same packet and compare their signal side by side. Packets are decoded with a lean patched fork of `@michaelhart/meshcore-decoder` ([github.com/kybl/meshcore-decoder](https://github.com/kybl/meshcore-decoder)) — type, path, last-hop repeater IDs, RSSI, SNR, payload fields — to drive the grouping and labelling. The fork adds public-channel message decryption, corrected Path decoding, and per-hop SNR on Trace packets
 - **Seen repeaters table** — per-repeater statistics (RX count, max/last RSSI, max/last SNR, last seen); sortable columns
@@ -65,7 +65,7 @@ Web application for real-time monitoring of mesh traffic from a MeshCore **compa
 ## How to use
 
 1. Serve the directory over HTTPS or open `index.html` via `localhost`
-2. Click **Connect Bluetooth** (wireless) or **Connect USB** (wired serial) — or, in the Android app, **Connect WiFi** (raw TCP to a WiFi companion) — and select your MeshCore device — a companion radio, or (over USB) a repeater; the type is auto-detected (see [Device detection](#device-detection))
+2. Click **Connect Bluetooth** (wireless) or **Connect USB** (wired serial) — or, in the Android app, **Connect WiFi** (a companion in your network) — and select your MeshCore device — a companion radio, or (over USB) a repeater; the type is auto-detected (see [Device detection](#device-detection))
 3. Packet data appears automatically as the device receives mesh traffic
 
 ## Android app
@@ -74,7 +74,7 @@ A native Android wrapper is available for field use — see [`android/`](android
 
 The key benefit over a browser tab: the radio link (Bluetooth, USB, or WiFi) and GPS run in a **native foreground service**, so data collection keeps going with the screen off or the app in the background. A browser tab suspends and drops the connection when the screen turns off; the Android app doesn't.
 
-The Android app also adds a **WiFi** connection option — a raw TCP link to a companion running the WiFi firmware — which a browser can't provide, since browsers have no raw-socket API.
+The Android app also adds a **WiFi** connection option — a raw TCP link to a companion in your network — which a browser can't provide, since browsers have no raw-socket API.
 
 Install it from [F-Droid](https://f-droid.org/packages/cz.kyblsoft.meshcore.signaltester/) (updates arrive automatically in the F-Droid client), or download the APK from [GitHub releases](https://github.com/kybl/meshcore-signal-tester/releases).
 
@@ -88,6 +88,7 @@ Install it from [F-Droid](https://f-droid.org/packages/cz.kyblsoft.meshcore.sign
 | `style.css` | Styles |
 | `app.js` | Application logic (Bluetooth, decoding, rendering) |
 | `signal3d.js` | Three.js-based 3D signal map |
+| `radio-finder.js` | Finds radios in the WiFi network (Android app only) |
 | `native-bridge.js` | No-op on the web; bridges Bluetooth, USB serial, WiFi (TCP) and Geolocation to native code inside the Android app |
 | `vendor/` | Locally bundled JS deps (three.js, MapControls, meshcore-decoder) so the app runs fully offline |
 | `android/` | Native Android wrapper for background (screen-off) capture |
@@ -124,7 +125,11 @@ The app accumulates incoming bytes and extracts complete frames as they arrive, 
 
 ### WiFi — raw TCP (Android app only)
 
-A companion running the WiFi firmware listens on a TCP port and speaks the **exact same `0x3c`/`0x3e` + 16-bit-length framing as USB serial**, so the app reuses its serial frame parser unchanged. Browsers can't open raw TCP sockets, so this transport exists only in the native Android wrapper: native code opens the socket and bridges the byte stream to the web layer. You enter the device's IP and port (the port is whatever the WiFi firmware build is configured for). This mirrors how the official cross-platform MeshCore app reaches a WiFi companion.
+A companion that is in a WiFi network listens on a TCP port and speaks the **exact same `0x3c`/`0x3e` + 16-bit-length framing as USB serial**, so the app reuses its serial frame parser unchanged. Browsers can't open raw TCP sockets, so this transport exists only in the native Android wrapper: native code opens the socket and bridges the byte stream to the web layer. This mirrors how the official cross-platform MeshCore app reaches a WiFi companion.
+
+Many ESP32 radios have WiFi in their Bluetooth firmware, too (v1.18.0+). To get such a radio into your network, connect over Bluetooth and type into the **Companion console**: `set wifi.ssid <name>`, `set wifi.pwd <password>` and `reboot`. A while later `get wifi.ip` tells its address. (These radios only see 2.4 GHz networks.)
+
+A Heltec V4 with an OLED display (the firmware for the one with a color display lacks it) and firmware v1.19.0+ announces itself in the network as `_meshcore._tcp` (multicast DNS), with the name of the node. While the WiFi form is open, the app asks for this service every 3 s and lists who answers. It also asks before it reconnects to a radio found this way, so it finds it even if its address has changed. Any other radio needs its IP address and port (5000 unless the firmware was built with another one).
 
 ### Common command flow
 

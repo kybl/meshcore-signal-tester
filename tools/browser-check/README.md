@@ -65,8 +65,9 @@ disconnected. Some scenarios run the Android app's page:
 that a capture goes on with the screen off (packets are saved, nothing is
 drawn), that a page replacing one that has died gets the radio back, that a
 radio that was lost isn't reconnected while the user chooses another one, that
-Bluetooth and WiFi don't connect at once, and that the app isn't let go while
-packets wait for space on a full storage. The script
+Bluetooth and WiFi don't connect at once, that radios in the WiFi network are
+found, also at a new address, and that the app isn't let go while packets wait
+for space on a full storage. The script
 imitates two habits of Chrome the emulation lacks: frames go to the object that
 made the subscription, and a write is refused while another one is under way.
 Pass part of a scenario's name to run only that one; `APP_ROOT=<dir>` runs it on

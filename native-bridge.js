@@ -535,7 +535,8 @@
     if (typeof window.AndroidWifi !== 'undefined') {
         var _wifiPort = null;
 
-        window.__mcMakeWifiPort = function (host, tcpPort) {
+        // about: what else the page wants to get back from getInfo()
+        window.__mcMakeWifiPort = function (host, tcpPort, about) {
             var opened = false;
             var stream = makeReadStream();
             var reader = stream.reader;
@@ -549,7 +550,7 @@
                 close: function () { return Promise.resolve(); }
             };
             var port = {
-                getInfo: function () { return { wifi: true, host: host, port: tcpPort }; },
+                getInfo: function () { return Object.assign({ wifi: true, host: host, port: tcpPort }, about); },
                 get readable() { return { getReader: function () { return reader; } }; },
                 get writable() { return { getWriter: function () { return writer; } }; },
                 open: function () {
@@ -579,6 +580,15 @@
             if (!_wifiPort) return;
             _wifiPort._onClosed();
             _wifiPort._dispatch('disconnect', { target: _wifiPort });
+        };
+
+        // Send a packet to everybody in the local network (multicast DNS). The
+        // answers come as events for two seconds — see radio-finder.js.
+        window.__mcAskNetwork = function (packet) {
+            try { window.AndroidWifi.ask(bytesToB64(packet)); } catch (e) {}
+        };
+        window.__mcNetworkAnswer = function (from, b64) {
+            window.dispatchEvent(new CustomEvent('mc-network-answer', { detail: { from: from, packet: b64ToBytes(b64) } }));
         };
     }
 
