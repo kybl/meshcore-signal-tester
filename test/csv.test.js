@@ -4,7 +4,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CSV_HEADER, escapeCsvValue, parseCsvLine, splitCsvRecords, buildCsv, parseCsv } from '../csv.js';
+import { CSV_HEADER, escapeCsvValue, parseCsvLine, splitCsvRecords, buildCsv, parseCsv, receptionKey, savedHashes } from '../csv.js';
 
 // ---- escapeCsvValue -------------------------------------------------------
 
@@ -178,16 +178,18 @@ test('a header missing required columns reports a format error', () => {
     assert.equal(r.error, 'format');
 });
 
-test('rows with an unparseable time are skipped, not fatal', () => {
+test('rows with an unparseable time are skipped and counted, not fatal', () => {
     const text = [
         CSV_HEADER.join(','),
         'not-a-date,X,H0,AA,1,,-90,,,,,',
         new Date(Date.UTC(2026, 0, 1)).toISOString() + ',X,H1,AA,1,,-90,,,,,',
+        CSV_HEADER.join(','),      // two files put together: nothing is missing
+        new Date(Date.UTC(2026, 0, 2)).toISOString() + ',X,H2,AA,1,,-90,,,,,',
     ].join('\r\n');
-    const { ok, rows } = parseCsv(text);
+    const { ok, rows, skipped } = parseCsv(text);
     assert.ok(ok);
-    assert.equal(rows.length, 1);
-    assert.equal(rows[0].hash, 'H1');
+    assert.deepEqual(rows.map(r => r.hash), ['H1', 'H2']);
+    assert.equal(skipped, 1);
 });
 
 test('a leading UTF-8 BOM is stripped before parsing', () => {
@@ -257,6 +259,50 @@ test("parseCsv: the debug simulator's synthetic raw_hex round-trips", () => {
     assert.equal(r.rows[1].rawHex, '');
 });
 
+
+test('parseCsv: two files put together: the contacts of both, nothing is malformed', () => {
+    const file = (key, name, day) => buildCsv({ contacts: [{ pubKeyFullHex: key.repeat(32), name, lat: 50, lon: 14 }],
+        observations: [{ time: Date.UTC(2026, 0, day), type: 'X', hash: 'H' + day, rawId: key, snr: 1, rssi: -90 }] });
+    const r = parseCsv(file('5e', 'Hilltop', 1) + '\r\n' + file('a1', 'Tower', 2));
+    assert.ok(r.ok);
+    assert.equal(r.skipped, 0);
+    assert.deepEqual(r.contacts.map(c => c.name), ['Hilltop', 'Tower']);
+    assert.deepEqual(r.rows.map(x => x.hash), ['H1', 'H2']);
+});
+
+test('parseCsv: a date with dots has the day first', () => {
+    const r = parseCsv([HDR, ...['5.1.2027 10:20:30', '05. 01. 2027 10:20', '25.12.2026', '2027-01-05T10:20:30', '13.13.2026'].map((t, i) => `${t},T,ab0${i},5E,1,,-90,,,,,`)].join('\n'));
+    assert.deepEqual(r.rows.map(x => { const d = new Date(x.time); return [d.getFullYear(), d.getMonth() + 1, d.getDate(), d.getHours(), d.getMinutes()].join(); }),
+        ['2027,1,5,10,20', '2027,1,5,10,20', '2026,12,25,0,0', '2027,1,5,10,20']);
+    assert.equal(r.skipped, 1);   // there is no 13th month
+});
+
+test('parseCsv: an id that a spreadsheet has taken for a number gets its 0 back', () => {
+    const ids = ['5', '0', '512', '05', '5E9', '5/A1', '5E/A1', 'direct', 'unknown'];
+    const r = parseCsv([HDR, ...ids.map((id, i) => `2024-01-01T00:00:0${i}Z,T,abcd,${id},1,,-90,,,,,`)].join('\n'));
+    assert.equal(r.skipped, 0);
+    assert.deepEqual(r.rows.map(x => x.repeater), ['05', '00', '0512', '05', '05E9', '05/A1', '5E/A1', 'direct', 'unknown']);
+});
+
+test('parseCsv: old answers to "Discover nodes" (numbered anew in every session) of two files stay apart', () => {
+    const file = day => parseCsv([HDR, `2024-0${day}-01T00:00:00Z,Repeater DSC,DSC:1,5E,1,,-90,,,,,`,
+        `2024-0${day}-01T00:00:00Z,Repeater DSC,DSC:2,A1,1,,-90,,,,,`].join('\n')).rows.map(r => r.hash);
+    assert.equal(new Set([...file(1), ...file(2)]).size, 4);
+    assert.deepEqual(file(1), file(1), 'the same file again: the same rows');
+    // as written since 1.3.2, and everything else, stays as it is
+    const kept = parseCsv([HDR, '2024-01-01T00:00:00Z,T,DSC:mycbzt1c-1,5E,1,,-90,,,,,', '2024-01-01T00:00:00Z,T,TR:0000ABCD,5E,1,,-90,,,,,'].join('\n'));
+    assert.deepEqual(kept.rows.map(r => r.hash), ['DSC:mycbzt1c-1', 'TR:0000ABCD']);
+});
+
+test('a reception that an older version has saved under its old name is the one in the file', () => {
+    const time = Date.UTC(2024, 0, 1), [r] = parseCsv([HDR, '2024-01-01T00:00:00Z,Repeater DSC,DSC:12,5,1,,-90,,,,,'].join('\n')).rows;
+    const inFile = receptionKey(r.hash, r.repeater, r.time);
+    assert.notEqual(r.hash, 'DSC:12');
+    assert.equal(receptionKey('DSC:12', '5', time), inFile);
+    assert.ok(savedHashes(r.hash).has('DSC:12') && savedHashes(r.hash).has(r.hash));
+    for (const other of [['DSC:13', '5', time], ['DSC:12', '6', time], ['DSC:12', '5', time + 1]]) assert.notEqual(receptionKey(...other), inFile);
+    assert.deepEqual([...savedHashes('ABCD')], ['ABCD']);
+});
 
 test('parseCsv: trace hop SNRs round-trip; files without hop_snr still import', () => {
     const csv = buildCsv({ observations: [

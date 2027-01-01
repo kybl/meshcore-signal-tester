@@ -56,7 +56,7 @@ export class PhonePosition {
         const known = this._track.filter(p => p.at <= at), recent = known.filter(p => at - p.at <= TRACK_MS);
         // After a gap, the last one before it tells whether we have moved. (Not
         // on a computer: that may have been moved long ago.)
-        if (this.d.android && recent.length < known.length) recent.unshift(known.at(-1 - recent.length));
+        if (this.d.android && recent.length < known.length) recent.unshift(known[known.length - 1 - recent.length]);
         this._track = [...recent, { lat, lon, accuracy, at }];
     }
 
@@ -70,7 +70,7 @@ export class PhonePosition {
 
     // Is the last position good enough to say where we are now?
     isCurrent() {
-        const last = this._track.at(-1);
+        const last = this._track[this._track.length - 1];
         if (!last) return false;
         const { android, resting, now } = this.d;
         const since = android ? last.at : this._lostAt;
@@ -97,7 +97,7 @@ export class PhonePosition {
             text: `⚠ position ±${Math.round(this._roughM / 1000)} km`,
             why: 'the position is known only approximately',
         };
-        const last = this._track.at(-1);
+        const last = this._track[this._track.length - 1];
         if (last) return {
             text: `⚠ position ${formatGpsAge(Math.floor(Math.abs(this.d.now() - last.at) / 1000))} old`,
             why: 'the last phone/browser position is too old',

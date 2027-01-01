@@ -16,7 +16,7 @@
 // driven by the onRename/onSplit hooks. Unit-tested with stub hooks in
 // test/column-model.test.js.
 
-import * as ColumnKey from './column-key.js?v=3';
+import * as ColumnKey from './column-key.js?v=4';
 
 // Colour ranges for the per-column swatch (see color() below).
 const REP_S_MIN = 55, REP_S_MAX = 92;   // saturation range (%) — stays vivid
@@ -25,33 +25,40 @@ const REP_DARK_BUMP = 18;               // dark variant adds this to lightness
 
 export class ColumnModel {
     #columns = [];
+    #version = 0;   // goes up when a column is added, renamed or removed
     #stats = new Map();
     #seeds = new Map();
-    #deps;   // { displayId, onRename(oldKey, newKey), onSplit(existingCol, collisionKey, existingPrec) }
+    #deps;   // { displayId, onAdd(key), onRename(oldKey, newKey), onSplit(existingCol, collisionKey, existingPrec) }
 
     constructor(deps) { this.#deps = deps; }
 
     // The ordered column list. TREAT AS READ-ONLY — all mutations go through
     // resolve/add/remove/rename/sort so the five owning flows stay in one place.
-    get list()  { return this.#columns; }
-    get count() { return this.#columns.length; }
-    has(col)    { return this.#columns.includes(col); }
+    get list()    { return this.#columns; }
+    get count()   { return this.#columns.length; }
+    get version() { return this.#version; }
+    has(col)      { return this.#columns.includes(col); }
 
     stats(col)     { return this.#stats.get(col); }
     statsEntries() { return this.#stats.entries(); }
 
-    add(col) { if (!this.#columns.includes(col)) this.#columns.push(col); }
+    add(col) { if (!this.#columns.includes(col)) { this.#columns.push(col); this.#version++; } }
 
     // Drop a column with its stats and colour seed (prune dissolve).
     remove(col) {
-        const idx = this.#columns.indexOf(col);
-        if (idx >= 0) this.#columns.splice(idx, 1);
+        this.#unlist(col);
         this.#stats.delete(col);
         this.#seeds.delete(col);
     }
 
+    #unlist(col) {
+        const idx = this.#columns.indexOf(col);
+        if (idx >= 0) { this.#columns.splice(idx, 1); this.#version++; }
+    }
+
     clear() {
         this.#columns = [];
+        this.#version++;
         this.#stats.clear();
         this.#seeds.clear();
     }
@@ -64,7 +71,7 @@ export class ColumnModel {
         for (const ev of events) {
             if (ev.type === 'rename') this.rename(ev.from, ev.to);
             else if (ev.type === 'split') this.#split(ev.existing, ev.collisionKey);
-            else if (ev.type === 'add') this.add(ev.key);
+            else if (ev.type === 'add') { this.add(ev.key); this.#deps.onAdd?.(ev.key); }
         }
         return key;
     }
@@ -80,20 +87,21 @@ export class ColumnModel {
         const newIdx = this.#columns.indexOf(newKey);
         if (newIdx >= 0) this.#columns.splice(oldIdx, 1);
         else             this.#columns[oldIdx] = newKey;
+        this.#version++;
 
         const oldData = this.#stats.get(oldKey);
         if (oldData) {
             const newData = this.#stats.get(newKey);
             if (newData) {
-                const newer = oldData.lastSeen >= newData.lastSeen ? oldData : newData;
+                const [newer, older] = oldData.lastSeen >= newData.lastSeen ? [oldData, newData] : [newData, oldData];
                 const mergeMax = (a, b) => a == null ? b : b == null ? a : Math.max(a, b);
                 this.#stats.set(newKey, {
                     lastSeen:     Math.max(oldData.lastSeen, newData.lastSeen),
                     count:        oldData.count + newData.count,
                     maxSnr:       mergeMax(oldData.maxSnr,  newData.maxSnr),
                     maxRssi:      mergeMax(oldData.maxRssi, newData.maxRssi),
-                    lastSnr:      newer.lastSnr,
-                    lastRssi:     newer.lastRssi,
+                    lastSnr:      newer.lastSnr  ?? older.lastSnr,
+                    lastRssi:     newer.lastRssi ?? older.lastRssi,
                     minPrecision: Math.min(
                         oldData.minPrecision ?? ColumnKey.idPrecision(ColumnKey.colHead(oldKey)),
                         newData.minPrecision ?? ColumnKey.idPrecision(ColumnKey.colHead(newKey)),
@@ -136,18 +144,18 @@ export class ColumnModel {
     }
 
     // Recompute a column's stats from the given (RAM-window) points; a column
-    // with no points left is removed entirely.
-    recomputeFromPoints(col, points) {
+    // with no points left is removed entirely. With `keep` only its stats are:
+    // the disk has points of it, and mergeDiskAggregates brings their stats.
+    recomputeFromPoints(col, points, keep = false) {
         let count = 0, lastSeen = -1, maxSnr = null, maxRssi = null;
-        let lastSnr = null, lastRssi = null, minPrec = Infinity;
+        let lastSnr = null, lastRssi = null, snrAt = -1, rssiAt = -1, minPrec = Infinity;
         for (const p of points) {
             if (p.col !== col) continue;
             count++;
-            if (p.time > lastSeen) {
-                lastSeen = p.time;
-                lastSnr  = p.snr;
-                lastRssi = p.rssi;
-            }
+            if (p.time > lastSeen) lastSeen = p.time;
+            // (Each the newest there is, as in noteObservation: a reception may lack one.)
+            if (p.snr  != null && p.time > snrAt)  { snrAt  = p.time; lastSnr  = p.snr; }
+            if (p.rssi != null && p.time > rssiAt) { rssiAt = p.time; lastRssi = p.rssi; }
             if (p.snr  != null && (maxSnr  == null || p.snr  > maxSnr))  maxSnr  = p.snr;
             if (p.rssi != null && (maxRssi == null || p.rssi > maxRssi)) maxRssi = p.rssi;
             if (p.rawId) {
@@ -157,8 +165,7 @@ export class ColumnModel {
         }
         if (count === 0) {
             this.#stats.delete(col);
-            const idx = this.#columns.indexOf(col);
-            if (idx >= 0) this.#columns.splice(idx, 1);
+            if (!keep) this.#unlist(col);
             return;
         }
         if (!Number.isFinite(minPrec)) minPrec = ColumnKey.idPrecision(ColumnKey.colHead(col));
@@ -171,7 +178,8 @@ export class ColumnModel {
     // Widen the live stats from a per-column disk aggregate (the Display-window
     // chart cache): live entries keep their exact "last" values and only grow
     // their totals; columns known only from disk are (re)added whole. Returns
-    // whether anything changed (the caller re-renders then).
+    // whether anything changed (the caller re-renders then). (A short id on disk
+    // may turn out to be another repeater's as well, so that is noted, too.)
     mergeDiskAggregates(agg) {
         let changed = false;
         for (const [col, a] of agg) {
@@ -180,6 +188,7 @@ export class ColumnModel {
                 if (a.count > live.count) { live.count = a.count; changed = true; }
                 if (a.maxSnr  != null && (live.maxSnr  == null || a.maxSnr  > live.maxSnr))  { live.maxSnr  = a.maxSnr;  changed = true; }
                 if (a.maxRssi != null && (live.maxRssi == null || a.maxRssi > live.maxRssi)) { live.maxRssi = a.maxRssi; changed = true; }
+                live.minPrecision = Math.min(live.minPrecision, a.minPrecision);
                 continue;
             }
             if (!Number.isFinite(a.minPrecision)) a.minPrecision = ColumnKey.idPrecision(ColumnKey.colHead(col));

@@ -32,9 +32,13 @@ export class MapCache {
     #req = 0;            // monotonic token so only the latest concurrent refresh commits
     #detailLevel = null; // current LOD pyramid level of the detail layer (hysteresis state)
     #sentVer = -1;       // dataVer the outgoing-SNR layer was loaded for
+    #sinceRead = null;   // packets ingested while the detail layer is read
     #pending = null;     // packets ingested before the base layer exists
     #pushTimer = null;   // coalesces cell upserts into one geometry push
     #rebuildBusy = false;// guards the dot-budget escape-valve rebuild
+    #gen = 0;            // goes up when the layers are dropped: what is still being read for them is worth nothing
+    #building = null;    // the base layer being read from disk (once for all who wait for it)
+    #failed = false;     // something couldn't be read for the last view
 
     constructor(model, { targetDots = 2500, ...deps } = {}) {
         this.#model = model;
@@ -55,6 +59,13 @@ export class MapCache {
         return m;
     }
 
+    #fold(layer, o) {
+        const b = layer.bbox;
+        if (b && (o.lat < b.minLat || o.lat > b.maxLat || o.lon < b.minLon || o.lon > b.maxLon)) return;
+        const key = this.#cellKey(layer.cell, o.rawId, o.lat, o.lon);
+        layer.cells.set(key, { ...o, count: (layer.cells.get(key)?.count ?? 0) + 1 });
+    }
+
     // Fold one live observation into the RAM cell layers. The new point is by
     // definition the newest in its cell, so it always becomes the representative.
     upsert(o) {
@@ -63,21 +74,7 @@ export class MapCache {
             (this.#pending ??= []).length < 1000 && this.#pending.push(o);
             return;
         }
-        // First-ever point: seed the cell at the same rung a disk rebuild of a
-        // tiny extent would pick — cellFor's 5 m floor snapped onto the 2·2ⁿ
-        // ladder (= 4 m, level 1). A raw off-ladder 5 here silently broke the
-        // "base nests with the detail levels" invariant (refresh() derives
-        // baseLevel by rounding, so the gate compared against a 4 m level while
-        // the real bin was 5 m) until a budget-overflow rebuild re-snapped it.
-        if (!base.cell) base.cell = MapLod.cellMetersForLevel(MapLod.levelForCellMeters(5));
-        const bKey = this.#cellKey(base.cell, o.rawId, o.lat, o.lon);
-        base.cells.set(bKey, { ...o, count: (base.cells.get(bKey)?.count ?? 0) + 1 });
-        const d = this.#detail;
-        if (d && o.lat >= d.bbox.minLat && o.lat <= d.bbox.maxLat
-              && o.lon >= d.bbox.minLon && o.lon <= d.bbox.maxLon) {
-            const dKey = this.#cellKey(d.cell, o.rawId, o.lat, o.lon);
-            d.cells.set(dKey, { ...o, count: (d.cells.get(dKey)?.count ?? 0) + 1 });
-        }
+        this.#add(o);
         // Walking into new territory at the 5 m floor can blow the dot budget —
         // rebuild the base once with a properly sized cell when it does. With
         // many repeaters it may still be over the budget then (the cell is
@@ -93,6 +90,20 @@ export class MapCache {
             return;
         }
         this.schedulePush();
+    }
+
+    #add(o) {
+        const base = this.#base;
+        // First-ever point: seed the cell at the same rung a disk rebuild of a
+        // tiny extent would pick — cellFor's 5 m floor snapped onto the 2·2ⁿ
+        // ladder (= 4 m, level 1). A raw off-ladder 5 here silently broke the
+        // "base nests with the detail levels" invariant (refresh() derives
+        // baseLevel by rounding, so the gate compared against a 4 m level while
+        // the real bin was 5 m) until a budget-overflow rebuild re-snapped it.
+        if (!base.cell) base.cell = MapLod.cellMetersForLevel(MapLod.levelForCellMeters(5));
+        this.#fold(base, o);
+        if (this.#detail) this.#fold(this.#detail, o);
+        this.#sinceRead?.push(o);
     }
 
     // Hand the merged cell layers to the map, coalesced so a packet burst costs
@@ -127,6 +138,38 @@ export class MapCache {
         })));
     }
 
+    // Read the base layer from disk.
+    async #buildBase(from, cellFor) {
+        const gen = this.#gen;
+        // The packets there are by now are on disk after the flush, so the scan
+        // finds them. Those that come later are added at the end. (They may be on
+        // disk by then as well, so the scan leaves them out.)
+        const now = Date.now(), flushed = this.#pending?.length ?? 0;
+        await this.#model.flush();
+        const s = await this.#model.regionStats(from, Infinity, null);
+        if (gen !== this.#gen) return;
+        let base = { cells: new Map(), cell: 0, at: Date.now(), built: 0 };
+        if (s.count) {
+            // Snap the coarse full-extent cell onto the LOD ladder so the
+            // base nests with the detail levels and stays stable.
+            const cell = MapLod.cellMetersForLevel(
+                MapLod.levelForCellMeters(cellFor(s.minLat, s.maxLat, s.minLon, s.maxLon)));
+            const pts = await this.#model.gridObs(from, now, (lat, lon) => MapLod.cellIndices(cell, lat, lon), null);
+            base = { cells: this.#cellsFrom(pts, cell), cell, at: Date.now(), built: pts.length };
+        }
+        // Packets from the future (the clock was ahead) belong to it as well.
+        const later = [];
+        await this.#model.eachObs(now + 1, Infinity, o => { if (o.lat != null && o.lon != null) later.push(o); });
+        if (gen !== this.#gen) return;
+        this.#base = base;
+        this.#key = null;
+        const since = (this.#pending ?? []).slice(flushed), id = o => o.time + '|' + o.rawId;
+        this.#pending = null;
+        const known = new Set(since.map(id));
+        for (const o of [...later.filter(o => !known.has(id(o))), ...since])
+            this.#add({ lat: o.lat, lon: o.lon, snr: o.snr, rssi: o.rssi, time: o.time, rawId: o.rawId });
+    }
+
     async refresh(bbox = null, mpp = null) {
         if (!this.#model.ready) return;
         // This runs concurrently (import/fit refresh + user zoom/pan), and each
@@ -135,7 +178,8 @@ export class MapCache {
         // result — so after zooming you keep seeing the coarse "fit" grid until
         // some later event (app switch) fires a fresh, uncontested refresh.
         // Stamp each call; only the latest one commits its result.
-        const myReq = ++this.#req;
+        const myReq = ++this.#req, gen = this.#gen;
+        this.#failed = false;
         // Same cutoff as every other view (follows the frozen chart clock); 0 = All.
         const from = this.#deps.displayCutoff() || -Infinity;
         const TARGET_DOTS = this.#targetDots;
@@ -150,44 +194,24 @@ export class MapCache {
             // Outgoing (sent) SNR is low-volume and has no spatial index, so load
             // the whole window when (re)building; live ones arrive via the sent
             // tail in signal3d.
-            if (this.#sentVer !== this.#model.dataVer) {
+            const ver = this.#model.dataVer;
+            if (this.#sentVer !== ver) {
                 const sentPts = [];
                 await this.#model.eachSent(from, Infinity, r => {
                     if (r.lat == null || r.lon == null) return;
                     sentPts.push({ lat: r.lat, lon: r.lon, snr: r.snr, time: r.time,
                                    rawId: r.rawId, col: this.#deps.resolveCol(r.rawId) });
                 });
+                if (gen !== this.#gen) return;   // (the refresh for the new window reads them again)
                 this.#deps.pushSentPoints(sentPts);
-                this.#sentVer = this.#model.dataVer;
+                this.#sentVer = ver;
             }
             // Build the base layer only when absent (Display change drops it).
             // Freshness and expiry are handled in RAM — no periodic rescan.
-            if (!this.#base) {
-                // Points that arrived without a base were already buffered to
-                // the store (the app buffers before it upserts), so the flush
-                // puts them on disk and the build below counts them; only the
-                // ones arriving after this point must be replayed — replaying
-                // all of them counted the early ones twice.
-                const flushedPending = this.#pending?.length ?? 0;
-                await this.#model.flush();   // the disk build must include everything buffered
-                const s = await this.#model.regionStats(from, Infinity, null);
-                if (s.count) {
-                    // Snap the coarse full-extent cell onto the LOD ladder so the
-                    // base nests with the detail levels and stays stable.
-                    const cell = MapLod.cellMetersForLevel(
-                        MapLod.levelForCellMeters(cellFor(s.minLat, s.maxLat, s.minLon, s.maxLon)));
-                    const pts = await this.#model.gridObs(from, Infinity, (lat, lon) => MapLod.cellIndices(cell, lat, lon), null);
-                    this.#base = { cells: this.#cellsFrom(pts, cell), cell, at: Date.now(), built: pts.length };
-                } else {
-                    this.#base = { cells: new Map(), cell: 0, at: Date.now(), built: 0 };
-                }
-                this.#key = null;
-                // Packets that arrived while there was no base yet (startup race)
-                const pend = this.#pending;
-                this.#pending = null;
-                if (pend) for (const o of pend.slice(flushedPending)) this.upsert(o);
-            }
+            if (!this.#base)
+                await (this.#building ??= this.#buildBase(from, cellFor).finally(() => { if (gen === this.#gen) this.#building = null; }));
             const base = this.#base;
+            if (gen !== this.#gen || !base) return;
             const baseLevel = base.cell ? MapLod.levelForCellMeters(base.cell) : Infinity;
             // Detail layer for the current view, over a bbox padded so the
             // coarse/fine seam sits off-screen. Clustering here is DENSITY-driven,
@@ -218,12 +242,16 @@ export class MapCache {
             if (key === this.#key) return;
             let detail = null;
             if (detailBbox) {
+                this.#sinceRead = [];
                 await this.#model.flush();   // fine grid must include the freshest packets
                 // One fine (raw) query over the viewport; step up levels only while
                 // the count exceeds the budget. Coarsening the raw cells is exact
                 // (see MapLod.coarsenCells), so this equals querying that level.
                 let lvl = 0, cell = MapLod.cellMetersForLevel(0);
-                let arr = await this.#model.gridObs(from, Infinity, (lat, lon) => MapLod.cellIndices(cell, lat, lon), detailBbox);
+                // (Each notch of a mouse wheel asks for a view of its own. Reading for
+                // one that is left already would only hold up the newest.)
+                let arr = await this.#model.gridObs(from, Infinity, (lat, lon) => MapLod.cellIndices(cell, lat, lon), detailBbox,
+                    () => myReq !== this.#req);
                 while (arr.length > this.#targetDots && lvl + 1 < baseLevel) {
                     lvl++; cell = MapLod.cellMetersForLevel(lvl);
                     arr = MapLod.coarsenCells(arr, cell);
@@ -232,18 +260,36 @@ export class MapCache {
             }
             // A newer refresh superseded us while we queried — don't clobber its
             // (finer) result with this stale one.
-            if (myReq !== this.#req) return;
+            if (myReq !== this.#req || gen !== this.#gen) return;
             this.#detail = detail;
+            // Those that have come meanwhile. (Some of them may have been read, too.)
+            if (detail) for (const o of this.#sinceRead) {
+                const had = detail.cells.get(this.#cellKey(detail.cell, o.rawId, o.lat, o.lon));
+                if (!(had?.time >= o.time)) this.#fold(detail, o);
+            }
             this.push();
             this.#key = key;
         } catch (e) {
             console.warn('Wide-map load failed:', e);
+            if (myReq === this.#req) this.#failed = true;
+        } finally {
+            if (myReq === this.#req) this.#sinceRead = null;
         }
+    }
+
+    // To be called from time to time: if something couldn't be read for the view
+    // shown now, try again. (Without the base layer, no new dot would appear.)
+    async retry() {
+        if (!this.#failed) return;
+        const view = this.#deps.lastView();
+        await this.refresh(view?.bbox ?? null, view?.mpp ?? null);
     }
 
     // Display window changed: the layers are for the old window — drop them so
     // the follow-up refresh rebuilds the base over the new extent.
     dropLayers() {
+        this.#gen++;
+        this.#building = null;
         this.#base = null;
         this.#detail = null;
         this.#key = null;
@@ -251,6 +297,8 @@ export class MapCache {
     }
 
     clear() {
+        this.#gen++;
+        this.#building = null;
         this.#base = null;
         this.#detail = null;
         this.#key = null;

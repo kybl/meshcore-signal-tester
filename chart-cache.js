@@ -30,6 +30,10 @@ export class ChartCache {
     #pending = [];           // live upserts that arrived while a build was in flight
                              // or the base was missing — see rebuildBase()
     #healAt = 0;             // last self-heal attempt, to debounce retries
+    #zoomBuild = 0;          // number of the last zoom-layer build started,
+    #zoomBuilt = 0;          // … and of the newest one that has landed
+    #zoomReads = new Set();  // those under way: the live upserts since each began
+    #gen = 0;                // goes up when the layers are dropped: what is still being read for them is worth nothing
 
     constructor(model, { bucketCount = 1500, ...deps } = {}) {
         this.#model = model;
@@ -43,6 +47,7 @@ export class ChartCache {
     // Is this outgoing point in the layer? (Its time doesn't tell: a point may
     // still have been waiting to be saved when the layer was read.)
     hasSent(p)     { return this.#sentKeys.has(p.label + '|' + p.time); }
+    renameCol(oldKey, newKey) { for (const p of this.#sentPoints) if (p.col === oldKey) p.col = newKey; }
 
     // Re-establish the wide/All bucket cache if it is missing during live
     // capture. That cache is the ONLY source the charts read in a wide window,
@@ -87,7 +92,7 @@ export class ChartCache {
         // Pin the window this build is for; if Display changes while we await disk
         // a newer build owns the base, so discard this (possibly different-window)
         // result rather than clobbering it.
-        const lifetime = this.#deps.displayLifetime();
+        const lifetime = this.#deps.displayLifetime(), gen = this.#gen;
         // Bucket over the same window the charts actually render: [from, nowRef].
         // nowRef is the frozen chart clock (import / paused) or live now. Bounding
         // the upper edge matters because bucketObs derives the bucket width from
@@ -98,18 +103,10 @@ export class ChartCache {
         const nowRef = this.#deps.frozenAt() ?? snapshotAt;
         const from = isFinite(lifetime) ? nowRef - lifetime : -Infinity;
         try {
-            const { buckets, width, lo } = await this.#model.bucketObs(from, nowRef, this.#bucketCount);
-            // Packets from the future (the clock was ahead) belong to it as well.
-            const later = [];
-            await this.#model.eachObs(nowRef + 1, Infinity, o => { later.push(o); });
-            if (this.#deps.displayLifetime() !== lifetime) return;
-            const cells = new Map();
-            for (const b of buckets) cells.set(b.rawId + '|' + b.bIdx, b);
-            this.#base = { cells, width, lo };
-            const key = (time, rawId, hash) => `${time}|${rawId}|${hash ?? ''}`;
-            const queued = new Set(this.#pending.map(p => key(p[0], p[3], p[5])));
-            for (const o of later) if (!queued.has(key(o.time, o.rawId, o.hash))) this.#fold(this.#base, o.time, o.snr, o.rssi, o.rawId, null, o.hash);
-            for (const p of this.#pending) if (p[0] > nowRef) this.#fold(this.#base, ...p);
+            const read = await this.#read(from, nowRef, Infinity);
+            if (this.#deps.displayLifetime() !== lifetime || gen !== this.#gen) return;
+            this.#base = this.#layer(read, this.#pending);
+            const cells = this.#base.cells;
             // Seed canonical repeater columns from the disk buckets, applying the
             // same promote/merge as live ingest. Without this, a node seen at
             // several path-prefix lengths (e.g. 11 / 1122 / 112233) splits into
@@ -135,6 +132,27 @@ export class ChartCache {
         }
     }
 
+    // The buckets of the packets up to `now` from disk, and those after it (up to
+    // `to`) one by one: packets from the future (the clock was ahead).
+    async #read(from, now, to) {
+        const later = [];
+        const read = await this.#model.bucketObs(from, Math.min(now, to), this.#bucketCount);
+        if (to > now) await this.#model.eachObs(now + 1, to, o => { later.push(o); });
+        return { ...read, later, now, to };
+    }
+
+    // A layer of what has been read and of the live packets that have come since.
+    // (These may be among the later ones from disk, too.)
+    #layer({ buckets, width, lo, later, now, to }, live) {
+        const layer = { cells: new Map(), width, lo };
+        for (const b of buckets) layer.cells.set(b.rawId + '|' + b.bIdx, b);
+        const key = (time, rawId, hash) => `${time}|${rawId}|${hash ?? ''}`;
+        const queued = new Set(live.map(p => key(p[0], p[3], p[5])));
+        for (const o of later) if (!queued.has(key(o.time, o.rawId, o.hash))) this.#fold(layer, o.time, o.snr, o.rssi, o.rawId, null, o.hash);
+        for (const p of live) if (p[0] > now && p[0] <= to) this.#fold(layer, ...p);
+        return layer;
+    }
+
     // Finer buckets over the (padded) zoom window, so zooming in reveals real
     // detail instead of magnifying the base's coarse buckets. The ±1-span pad
     // gives the decimator a neighbour point outside each edge for the
@@ -142,24 +160,37 @@ export class ChartCache {
     async rebuildZoomLayer() {
         const z = this.#deps.zoomWindow();
         if (!z || !this.#model.ready) return;
-        const zspan = z.tMax - z.tMin;
+        const zspan = z.tMax - z.tMin, from = z.tMin - zspan, to = z.tMax + zspan;
+        const build = ++this.#zoomBuild, gen = this.#gen;
+        const now = Date.now(), live = [];   // (see #rebuildBase)
+        this.#zoomReads.add(live);
         try {
             await this.#model.flush();   // (or the packets of the last second would be missing)
-            const { buckets, width, lo } = await this.#model.bucketObs(z.tMin - zspan, z.tMax + zspan, this.#bucketCount);
-            const cells = new Map();
-            for (const b of buckets) cells.set(b.rawId + '|' + b.bIdx, b);
-            this.#zoomLayer = { cells, width, lo, from: z.tMin - zspan, to: z.tMax + zspan };
+            const read = await this.#read(from, now, to);
+            if (build < this.#zoomBuilt || gen !== this.#gen) return;   // overtaken by one for a later window
+            this.#zoomBuilt = build;
+            this.#zoomLayer = { ...this.#layer(read, live), from, to };
             this.derive();
         } catch (e) {
             console.warn('Chart zoom-layer build failed:', e);
+        } finally {
+            this.#zoomReads.delete(live);
         }
+    }
+
+    // Has the zoom window, which may move on with the time, left the zoom layer?
+    // Not for a while: that is three times as wide, and live packets are added to
+    // it. (Over many hours, reading it takes longer than until the next tick.)
+    get zoomLeft() {
+        const z = this.#deps.zoomWindow(), l = this.#zoomLayer;
+        return !!z && !this.#zoomReads.size && !(l && l.from <= z.tMin && l.to >= z.tMax);
     }
 
     dropZoomLayer() { this.#zoomLayer = null; }
 
     // Display window changed: both layers are for the old window — drop them so
     // the follow-up rebuild owns the base (render points stay until it lands).
-    dropLayers() { this.#base = null; this.#zoomLayer = null; }
+    dropLayers() { this.#gen++; this.#base = null; this.#zoomLayer = null; }
 
     // Fold one live observation into the bucket layers (base always, the zoom
     // layer when the time falls inside it).
@@ -169,6 +200,9 @@ export class ChartCache {
         // #rebuildBase. Bounded by build duration; the cap is a safety net.
         if ((this.#inflight > 0 || !this.#base) && this.#model.ready && this.#pending.length < 200_000)
             this.#pending.push([time, snr, rssi, rawId, type, hash]);
+        for (const live of this.#zoomReads) live.push([time, snr, rssi, rawId, type, hash]);
+        const zl = this.#zoomLayer;   // (read sooner than the base: nothing would add the packet to it later)
+        if (zl && time >= zl.from && time <= zl.to) this.#fold(zl, time, snr, rssi, rawId, type, hash);
         if (!this.#base) { this.ensureBase(); return; }   // self-heal; replayed from #pending
         const bIdx = this.#fold(this.#base, time, snr, rssi, rawId, type, hash);
         // "All" keeps a fixed bucket width from its build, so a long session can
@@ -180,8 +214,6 @@ export class ChartCache {
             this.ensureBase();
             return;
         }
-        const zl = this.#zoomLayer;
-        if (zl && time >= zl.from && time <= zl.to) this.#fold(zl, time, snr, rssi, rawId, type, hash);
         this.scheduleDerive();
     }
 
@@ -269,15 +301,17 @@ export class ChartCache {
     }
 
     // Per-column aggregate over the base buckets (count, maxes, true last
-    // SNR/RSSI by their own observation times, lastSeen ≈ newest bucket time,
-    // min id precision). Used to re-seed Seen Repeaters from the Display-window
-    // cache after the RAM window ages out. Returns null when there is no base.
+    // SNR/RSSI by their own observation times, min id precision). These are the
+    // numbers of the Display window; Seen Repeaters shows them, and is re-seeded
+    // from them after the RAM window ages out. Returns null when there is no base.
     aggregateRepeaterStats() {
         const base = this.#base;
         if (!base) return null;
-        const agg = new Map();
+        const agg = new Map(), cols = new Map(), cutoff = this.#deps.displayCutoff();
         for (const b of base.cells.values()) {
-            const col = this.#deps.resolveCol(b.rawId);
+            if (cutoff && base.lo + (b.bIdx + 1) * base.width < cutoff) continue;   // expired (see derive)
+            let col = cols.get(b.rawId);
+            if (col === undefined) cols.set(b.rawId, col = this.#deps.resolveCol(b.rawId));
             let a = agg.get(col);
             if (!a) {
                 a = { count: 0, lastSeen: -1, maxSnr: null, maxRssi: null,
@@ -288,7 +322,10 @@ export class ChartCache {
             a.count += b.count;
             if (b.snrMax  != null && (a.maxSnr  == null || b.snrMax  > a.maxSnr))  a.maxSnr  = b.snrMax;
             if (b.rssiMax != null && (a.maxRssi == null || b.rssiMax > a.maxRssi)) a.maxRssi = b.rssiMax;
-            if (b.time > a.lastSeen) a.lastSeen = b.time;
+            // (b.time is the middle of the bucket, which may be hours wide.)
+            const last = Math.max(b.lastSnrT ?? -Infinity, b.lastRssiT ?? -Infinity);
+            const seen = isFinite(last) ? last : b.exactTime ?? b.time;
+            if (seen > a.lastSeen) a.lastSeen = seen;
             // True last SNR/RSSI: the newest actual reading across buckets, each
             // tracked by its own observation time, exactly as live ingestion
             // keeps the last non-null value per metric.
@@ -300,7 +337,16 @@ export class ChartCache {
         return agg;
     }
 
+    // The ids that the packets of the Display window have come with.
+    rawIds() {
+        const base = this.#base, cutoff = this.#deps.displayCutoff(), ids = new Set();
+        if (base) for (const b of base.cells.values()) if (!cutoff || base.lo + (b.bIdx + 1) * base.width >= cutoff) ids.add(b.rawId);
+        return ids;
+    }
+
     clear() {
+        this.#gen++;
+        this.#pending = [];
         this.#renderPoints = [];
         this.#sentPoints = [];
         this.#sentKeys = new Set();

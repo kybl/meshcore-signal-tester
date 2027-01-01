@@ -102,6 +102,9 @@ body {
     padding-left: var(--inset-left);
     padding-right: var(--inset-right);
     color: var(--text-primary);
+    /* The help texts and the charts' info box are placed by its corner, also
+       when it isn't scaled and the filter bar has moved it down. */
+    position: relative;
     transform-origin: top left;
     transition: transform 0.25s ease, width 0.25s ease;
 }
@@ -467,7 +470,8 @@ html:not(.light-theme) .btn-connect:disabled {
     border-color: #667eea;
 }
 
-.btn-pause:disabled {
+.btn-pause:disabled,
+.btn-clear-data-header:disabled {
     opacity: 0.4;
     cursor: not-allowed;
 }
@@ -606,6 +610,9 @@ html:not(.light-theme) .btn-connect:disabled {
     font-weight: normal;
     margin-left: auto;
     white-space: nowrap;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 .section-header:hover {
     background: var(--bg-sig-hover);
@@ -787,7 +794,8 @@ html:not(.light-theme) .btn-connect:disabled {
 
 .snr-toggle-bar {
     display: flex;
-    gap: 14px;
+    flex-wrap: wrap;
+    gap: 2px 14px;
     padding: 3px 2px 5px;
 }
 .snr-toggle-label {
@@ -816,7 +824,7 @@ html:not(.light-theme) .btn-connect:disabled {
     overflow: hidden;
     height: 180px;
     min-height: 80px;
-    max-height: calc(100vh - 80px);
+    max-height: calc(100vh / var(--ui-scale) - 80px);
 }
 /* Let one finger scroll the page over a chart; two-finger pinch is handled in JS
    to zoom the X axis (and the wheel zooms on desktop). */
@@ -1302,7 +1310,7 @@ html:not(.light-theme) .btn-connect:disabled {
     white-space: nowrap;
 }
 
-.btn-clear-data-header:hover {
+.btn-clear-data-header:hover:not(:disabled) {
     background: rgba(200, 40, 40, 0.12);
     border-color: #c66;
     color: #e05050;
@@ -1648,11 +1656,9 @@ header .help-icon.active {
     font-size: 13px;
     line-height: 1.6;
     color: #c8ccd4;
-    /* Subtract the safe-area insets too: in the Android app (edge-to-edge) 100vh
-       includes the area under the status/navigation bars, so without this the
-       modal overflows under the nav bar and its bottom can't be scrolled into
-       view. env() is 0 on web, so the browser behaviour is unchanged. */
-    max-height: calc(100vh - 32px - var(--inset-top) - var(--inset-bottom));
+    /* What the overlay's padding leaves: in the Android app (edge-to-edge) that
+       keeps it clear of the status/navigation bars, too. */
+    max-height: 100%;
     overflow-y: auto;
     box-sizing: border-box;
 }
@@ -1816,13 +1822,14 @@ html.light-theme .help-modal-close-btn:hover { background: #dcdee2; }
 
 .msg-filter-bar {
     display: flex;
+    flex-wrap: wrap;    /* larger text on a phone */
     align-items: center;
     gap: 6px;
     padding: 4px 0 5px;
 }
 
 .msg-filter-input {
-    flex: 1;
+    flex: 1 1 120px;
     min-width: 0;
     font-size: 12px;
     padding: 4px 8px;
@@ -1874,6 +1881,7 @@ html.light-theme .msg-filter-clear:hover {
 
 .rep-filter-bar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 8px;
     padding: 14px 0 6px;
@@ -1886,8 +1894,8 @@ html.light-theme .msg-filter-clear:hover {
 }
 
 .rep-filter-bar .rep-filter-input {
-    flex: 0 1 180px;
-    max-width: 220px;
+    flex: 1 1 100px;
+    max-width: 180px;
 }
 
 .filter-applied-indicator {
@@ -2031,8 +2039,9 @@ html.light-theme .btn-show-all-repeaters.active:hover {
     position: relative;
     width: 100%;
     height: 460px;
-    min-height: 200px;
-    max-height: calc(100vh - 80px);
+    /* Lower than the screen: a touch or the wheel on the map moves the map, not the page. */
+    max-height: calc(100vh / var(--ui-scale) - 80px);
+    min-height: min(200px, calc(100vh / var(--ui-scale) - 80px));
     border-radius: 8px;
     /* visible, not hidden: the settings dropdown (top-right, inside the map)
        may be taller than the map — the canvas clips its own corners below */
@@ -2194,7 +2203,7 @@ html.light-theme .map-offline .map-empty {
 
 .map-info {
     position: absolute;
-    top: 10px;
+    bottom: 14px;   /* at the top are the buttons, in two or three rows on a phone */
     right: 10px;
     background: rgba(255, 255, 255, 0.92);
     /* A white card in BOTH themes, so pin its text dark — without this the
@@ -2233,6 +2242,7 @@ html.light-theme .map-offline .map-empty {
 .smi-look,
 .smi-pin {
     background: none;
+    color: inherit;   /* (a button's own color is white in the dark theme, like the card) */
     border: none;
     cursor: pointer;
     font-size: 13px;
@@ -2305,7 +2315,7 @@ html.light-theme .map-offline .map-empty {
 
 .smi-sig {
     font-size: 11px;
-    color: var(--text-muted);
+    color: #5a6a78;
     display: flex;
     align-items: center;
     gap: 6px;
@@ -2314,7 +2324,7 @@ html.light-theme .map-offline .map-empty {
 
 .smi-time {
     margin-left: auto;
-    color: var(--text-muted);
+    color: #5a6a78;
     font-size: 10px;
     white-space: nowrap;
     opacity: 0.75;
@@ -2363,7 +2373,6 @@ html.light-theme .debug-hint code {
 .debug-input-label {
     font-size: 11px;
     color: #aab;
-    white-space: nowrap;
 }
 html.light-theme .debug-input-label {
     color: #444;
@@ -2371,6 +2380,7 @@ html.light-theme .debug-input-label {
 
 .debug-input {
     flex: 0 1 220px;
+    min-width: 0;
     font-size: 12px;
     padding: 4px 8px;
     border: 1px solid var(--border);
@@ -2424,6 +2434,7 @@ html.light-theme .debug-input-label {
 }
 .map-overlay-buttons > * { pointer-events: auto; }
 .map-overlay-buttons .loc-source-warn {
+    white-space: normal;
     background: rgba(15, 15, 15, 0.55);
     padding: 2px 8px;
     border-radius: 10px;
@@ -2491,8 +2502,6 @@ html.light-theme .map-settings-btn:hover { background: rgba(0,0,0,0.32); border-
     display: flex;
     flex-direction: column;
     gap: 10px;
-    min-width: 240px;
-    max-width: min(320px, calc(100vw - 24px));
     white-space: normal;
     word-break: break-word;
     color: var(--text-primary);
@@ -2819,6 +2828,7 @@ html.light-theme .theme-toggle-btn:hover {
 .repeater-notice ul { margin: 4px 0 0; padding-left: 20px; }
 .repeater-notice li { margin: 2px 0; }
 .repeater-notice code {
+    overflow-wrap: anywhere;
     background: var(--bg-input);
     padding: 1px 5px;
     border-radius: 3px;
@@ -2900,7 +2910,10 @@ html.light-theme .theme-toggle-btn:hover {
     border: 2px solid #c0392b;
     border-radius: 12px;
     padding: 24px 28px;
-    max-width: 420px;
+    max-width: min(480px, 100%);
+    max-height: 100%;
+    overflow-y: auto;
+    box-sizing: border-box;
     text-align: center;
     box-shadow: 0 8px 28px rgba(0, 0, 0, 0.4);
 }
@@ -2916,6 +2929,8 @@ html.light-theme .theme-toggle-btn:hover {
     color: var(--text-primary);
     margin-bottom: 18px;
 }
+/* (Also when the text is too long for the window.) */
+.disconnect-alarm-box .btn-primary { position: sticky; bottom: 0; }
 
 /* ── Repeater console ───────────────────────────────── */
 
@@ -3011,3 +3026,50 @@ html.light-theme .theme-toggle-btn:hover {
 }
 
 .tools-row-end { justify-content: flex-end; margin: 6px 0 0; }
+
+.cannot-start {
+    margin: 0;
+    padding: calc(12px + var(--inset-top)) 16px 12px;
+    background: #b3261e;
+    color: #fff;
+    font-weight: 600;
+}
+
+/* ---- Narrow screens ----
+   With the text size "Larger" a phone is less than 200px wide in the units used
+   here (the body is scaled). What doesn't fit into the line there goes to the
+   next one instead of out of the screen. Where there is room for it, none of
+   this changes anything. */
+.app-title, .status-text, .connected-device-name, .radio-preset, .device-fw,
+.auto-reconnect-toggle, .btn-connect, #discoverBtn, .map-overlay-buttons > button {
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+.saved-btn { overflow-wrap: anywhere; }
+.sound-toggle, .size-label, .ping-bar, .chart-footer, .msg-table-pager { flex-wrap: wrap; }
+.ping-hint { flex: 1 1 120px; }
+.ttl-header-select { max-width: 100%; }
+/* The windows are outside <body> (see app.js), so they don't grow with it. (Nor
+   do the notices, which are always on top of something: they stay small.) */
+html.ui-large :is(.help-modal, .wifi-modal, .disconnect-alarm-box) { zoom: 1.3; }
+html.ui-larger :is(.help-modal, .wifi-modal, .disconnect-alarm-box) { zoom: 2; }
+html.ui-larger .disconnect-alarm-box { padding: 12px 14px; }
+.help-modal, .disconnect-alarm-box { overflow-wrap: break-word; }
+.wifi-modal-actions { flex-wrap: wrap; }
+/* How much <body> is scaled (see above). Lengths taken from the window (vw, vh)
+   are scaled, too: divide them by this. */
+html { --ui-scale: 1; }
+html.ui-small { --ui-scale: 0.8; }
+html.ui-large { --ui-scale: 1.3; }
+html.ui-larger { --ui-scale: 2; }
+@media (min-width: 1024px) {
+    html { --ui-scale: 1.3; }
+    html.ui-small { --ui-scale: 1.04; }
+    html.ui-large { --ui-scale: 1.69; }
+    html.ui-larger { --ui-scale: 2.6; }
+}
+.map-container:fullscreen { --ui-scale: 1; }
+.map-settings-panel {
+    min-width: min(240px, calc(100vw / var(--ui-scale) - 32px));
+    max-width: min(320px, calc(100vw / var(--ui-scale) - 24px));
+}

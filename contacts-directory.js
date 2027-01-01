@@ -4,7 +4,7 @@
 //
 //   • the entries map  (pubKeyFullHex → {name, type, lat, lon, lastAdvert,
 //     lastmod, pubKeyFullHex}), fed by the device contact sync, adverts and
-//     CSV import;
+//     CSV import (the last two with `knownAt`, when that was known, by our clock);
 //   • the incremental-sync markers (lastmod), one PER COMPANION (keyed by its
 //     public key): the value is a timestamp from that radio's own clock and
 //     means "you already sent me everything up to here" — sending companion
@@ -20,11 +20,12 @@
 // pubkey), and colForPubKey() maps a full key back to the most specific live
 // column. Unit-tested in test/contacts-directory.test.js.
 
-import * as ColumnKey from './column-key.js?v=3';
+import * as ColumnKey from './column-key.js?v=4';
 
 export class ContactsDirectory {
     #entries = new Map();
     #lastmodByDevice = new Map();   // companion pubkey hex → lastmod
+    #readByDevice = new Map();      // companion pubkey hex → when its whole list was read
     #persistTimer = null;
     #deps;   // { ready: () => bool, persist: payload => void, onCountChanged: () => void }
 
@@ -35,9 +36,15 @@ export class ContactsDirectory {
     // Incremental-sync marker for one companion. An unknown device (or none
     // identified yet) gets 0 = full sync — correct, just slower.
     lastmodFor(deviceKey) { return (deviceKey && this.#lastmodByDevice.get(deviceKey)) || 0; }
-    setLastmod(deviceKey, v) {
-        if (!deviceKey || !Number.isFinite(v)) return;
-        this.#lastmodByDevice.set(deviceKey, v);
+    // A companion has sent everything it has above the marker. `newest`: the
+    // time of the newest contact sent, 0 if there was none.
+    // A radio whose clock has started anew gives contacts old times, and they'd
+    // never come: so 0 makes the next connection read the whole list again. Once
+    // a day will do, though: it can take 20 s.
+    synced(deviceKey, newest, now = Date.now()) {
+        if (!deviceKey) return;
+        if (!this.lastmodFor(deviceKey)) this.#readByDevice.set(deviceKey, now);   // this was the whole list
+        if (newest || now - (this.#readByDevice.get(deviceKey) ?? 0) > 24 * 3600e3) this.#lastmodByDevice.set(deviceKey, newest);
         this.schedulePersist();
     }
 
@@ -65,6 +72,7 @@ export class ContactsDirectory {
             for (const [k, v] of Object.entries(saved.lastmodByDevice))
                 if (Number.isFinite(v)) this.#lastmodByDevice.set(k, v);
         }
+        for (const [k, v] of Object.entries(saved.readByDevice ?? {})) if (Number.isFinite(v)) this.#readByDevice.set(k, v);
         this.#deps.onCountChanged();
     }
 
@@ -77,6 +85,7 @@ export class ContactsDirectory {
             this.#deps.persist({
                 entries: [...this.#entries.values()],
                 lastmodByDevice: Object.fromEntries(this.#lastmodByDevice),
+                readByDevice: Object.fromEntries(this.#readByDevice),
             });
         }, 1000);
     }
@@ -86,6 +95,7 @@ export class ContactsDirectory {
     clear() {
         this.#entries.clear();
         this.#lastmodByDevice.clear();
+        this.#readByDevice.clear();
         clearTimeout(this.#persistTimer); this.#persistTimer = null;
     }
 
@@ -99,10 +109,9 @@ export class ContactsDirectory {
         const out = [];
         for (const [key, val] of this.#entries)
             if (segs.some(p => key.startsWith(p))) out.push(val);
-        return out;
+        // In the order of the ids in the label ("5E11/5E22"), not of their arrival.
+        return out.sort((a, b) => (a.pubKeyFullHex < b.pubKeyFullHex ? -1 : 1));
     }
-
-    firstByPrefix(colKey) { return this.byPrefix(colKey)[0] ?? null; }
 
     // Display name for a column: the single match's name, or "a / b" for a
     // collision column with several matching contacts.

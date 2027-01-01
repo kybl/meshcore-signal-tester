@@ -104,8 +104,9 @@ checksum only changes when you intended to change the corresponding artifact.
 
 After installing, for screen-off capture to survive:
 
-1. Grant **Location** → choose **Allow all the time** (the app will prompt; on
-   Android 11+ you set "all the time" from the permission screen).
+1. Grant **Location** → choose **While using the app**, and leave **Precise** on
+   (Android 12+). That covers the screen-off capture, too: it runs as a
+   foreground service.
 2. Grant **Nearby devices / Bluetooth** and **Notifications** when prompted.
 3. Disable **battery optimization** for the app
    (Settings → Apps → MeshCore Signal Tester → Battery → Unrestricted).

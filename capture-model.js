@@ -18,7 +18,7 @@
 // The store is injectable (constructor option) so the model is unit-testable in
 // Node without IndexedDB — see test/capture-model.test.js.
 
-import { PacketStore } from './packet-store.js?v=29';
+import { PacketStore } from './packet-store.js?v=30';
 
 export class CaptureModel {
     #recent = new Map();     // hash → packet aggregate (the RAM window)
@@ -257,11 +257,11 @@ export class CaptureModel {
     eachHash(fromTime, cb)              { return this.#store.eachHash(fromTime, cb); }
     eachObs(fromTime, toTime, cb)       { return this.#store.eachObs(fromTime, toTime, cb); }
     eachSent(fromTime, toTime, cb)      { return this.#store.eachSent(fromTime, toTime, cb); }
-    gridObs(fromTime, toTime, cellFn, bbox = null) { return this.#store.gridObs(fromTime, toTime, cellFn, bbox); }
+    gridObs(fromTime, toTime, cellFn, bbox = null, givenUp = null) { return this.#store.gridObs(fromTime, toTime, cellFn, bbox, givenUp); }
     bucketObs(fromTime, toTime, buckets){ return this.#store.bucketObs(fromTime, toTime, buckets); }
     regionStats(fromTime, toTime, bbox = null) { return this.#store.regionStats(fromTime, toTime, bbox); }
     obsSpan(fromTime, toTime)           { return this.#store._obsSpan(fromTime, toTime); }
-    pruneOlderThan(cutoff)              { return this.#store.pruneOlderThan(cutoff); }
+    pruneOlderThan(cutoff, goOn)        { return this.#store.pruneOlderThan(cutoff, goOn); }
     setKV(k, v)                         { return this.#store.setKV(k, v); }
     getKV(k)                            { return this.#store.getKV(k); }
 

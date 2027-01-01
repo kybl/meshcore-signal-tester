@@ -12,6 +12,7 @@ function make() {
     const events = [];
     const m = new ColumnModel({
         displayId: id => id,
+        onAdd:    k => events.push(['add', k]),
         onRename: (o, n) => events.push(['rename', o, n]),
         onSplit:  (e, c, p) => events.push(['split', e, c, p]),
     });
@@ -27,7 +28,10 @@ test('resolve: a new raw id adds its column; a longer id promotes (rename hook)'
     // longer id for the same node → column promoted, hook told to retag views
     assert.equal(m.resolve('1234'), '1234');
     assert.deepEqual(m.list, ['1234']);
-    assert.deepEqual(events, [['rename', '12', '1234']]);
+    assert.deepEqual(events, [['add', '12'], ['rename', '12', '1234']]);
+    // another packet of the same node, or one that may be from it, is no news
+    m.resolve('1234'); m.resolve('12');
+    assert.equal(events.length, 2);
 });
 
 test('resolve: a sibling id splits a column that absorbed short-precision entries', () => {
@@ -77,6 +81,24 @@ test('remove drops column, stats and colour seed; clear resets everything', () =
 
 // ---- stats -------------------------------------------------------------------
 
+test('the version tells when the list of columns is another one', () => {
+    const { m } = make();
+    const changes = fn => { const was = m.version; fn(); return m.version !== was; };
+    assert.ok(changes(() => m.resolve('12')));
+    assert.ok(!changes(() => m.resolve('12')));
+    assert.ok(changes(() => m.resolve('12AB')), 'promoted');
+    m.noteObservation('12AB', '12', 1, 1, -90);
+    assert.ok(changes(() => m.resolve('12CD')), 'split');
+    assert.ok(!changes(() => { m.noteObservation('12CD', '12CD', 1, 1, -90); m.sort({ recentCount: new Map(), pageCounts: new Map() }); }));
+    assert.ok(!changes(() => m.recomputeFromPoints('12CD', [], true)), 'only its numbers');
+    assert.ok(changes(() => m.recomputeFromPoints('12CD', [])), 'no packets left');
+    assert.ok(changes(() => m.mergeDiskAggregates(new Map([['12CD', { count: 1, lastSeen: 1, minPrecision: 2 }]]))));
+    assert.ok(changes(() => m.rename('12CD', '12AB')), 'merged');
+    assert.ok(changes(() => m.remove('12AB')));
+    assert.ok(!changes(() => m.remove('12AB')), 'it was not there');
+    assert.ok(changes(() => m.clear()));
+});
+
 test('noteObservation accumulates like live ingest (nulls keep previous values)', () => {
     const { m } = make();
     m.add('AA');
@@ -103,6 +125,22 @@ test('recomputeFromPoints rebuilds stats and removes empty columns', () => {
     assert.equal(m.stats('AA').maxSnr, 8);
     assert.equal(m.stats('AA').lastSnr, 8);
     assert.ok(!m.has('GONE'), 'zero-point column removed');
+});
+
+test('recomputeFromPoints: a column of which only the disk has packets stays in the list', () => {
+    const { m } = make();
+    m.add('AA'); m.noteObservation('AA', 'AA', 1, 1, -90);
+    m.recomputeFromPoints('AA', [], true);
+    assert.ok(m.has('AA'));
+    assert.equal(m.stats('AA'), undefined);
+});
+
+test('a short id that only the disk still knows is ambiguous once a sibling comes', () => {
+    const { m, events } = make();
+    m.resolve('1234'); m.noteObservation('1234', '1234', 100, 5, -80);
+    m.mergeDiskAggregates(new Map([['1234', { count: 9, lastSeen: 90, maxSnr: 5, maxRssi: -80, lastSnr: 5, lastRssi: -80, minPrecision: 1 }]]));
+    m.resolve('1289');
+    assert.ok(events.some(e => e[0] === 'split' && e[1] === '1234'), JSON.stringify(events));
 });
 
 test('mergeDiskAggregates widens live totals and re-adds disk-only columns', () => {

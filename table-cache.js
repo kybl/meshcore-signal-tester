@@ -25,7 +25,7 @@ function keepStrongest(repeaters, key, entry) {
 
 export class TableCache {
     #model;
-    #deps;                       // { resolveCol, narrowFn, narrowKey, displayCutoff }
+    #deps;                       // { resolveCol, narrowFn, narrowKey, displayCutoff, deletedBefore }
     #pageSize;
     #pageData = new Map();       // hash → row entry (the disk page snapshot)
     #page = 0;
@@ -42,16 +42,23 @@ export class TableCache {
     #filteredTotal = null;       // effective row total under the active filters (null = unfiltered)
     #firstPageColCounts = new Map(); // per-column occurrences on page 0 (column sort key #2)
     #loadSeq = 0;                // guards concurrent loadPage calls (newest wins wholly)
+    #gen = 0;                    // goes up when the filters' lists are dropped: one still being read is worth nothing
+    #reading = new Set();        // for each list being read, the packets that have come in since: [hash, column]
+    #failed = null;              // the page that couldn't be read
+    #asked = null;               // the page that is being loaded
     #cameIn = 0;                 // new hashes since the page was opened (see recount)
 
-    constructor(model, { pageSize = 100, resolveCol, narrowFn, narrowKey, displayCutoff,
+    constructor(model, { pageSize = 100, resolveCol, narrowFn, narrowKey, displayCutoff, deletedBefore = () => 0,
                          msgFilter = () => '', rowMatches = () => true }) {
         this.#model = model;
         this.#pageSize = pageSize;
-        this.#deps = { resolveCol, narrowFn, narrowKey, displayCutoff, msgFilter, rowMatches };
+        this.#deps = { resolveCol, narrowFn, narrowKey, displayCutoff, deletedBefore, msgFilter, rowMatches };
     }
 
     get page()      { return this.#page; }
+    // The page to load again to stay there: the one the user will see next, if
+    // that is still being read.
+    get nextPage()  { return this.#asked ?? this.#failed ?? this.#page; }
     get pageCount() { return this.#pageCount; }
     get hashCount() { return this.#hashCount; }
     get pageSize()  { return this.#pageSize; }
@@ -61,10 +68,16 @@ export class TableCache {
     // Effective row total under the active narrowing/filter (null = unfiltered).
     get filterTotal()  { return this.#filteredTotal; }
     get firstPageColCounts() { return this.#firstPageColCounts; }
+    // The page that the last loadPage couldn't read (null: it could).
+    get failedPage() { return this.#failed; }
 
     // ---- union reads (page snapshot ∪ live recent window) -------------------
 
-    rowData(hash) { return this.#pageData.get(hash) ?? this.#model.recentGet(hash); }
+    // (The one that visibleRows shows, if there are two.)
+    rowData(hash) {
+        const page = this.#pageData.get(hash), recent = this.#model.recentGet(hash);
+        return page && !(this.#page === 0 && recent?.lastSeen > this.#cacheAt) ? page : recent;
+    }
     hasRow(hash)  { return this.#pageData.has(hash) || this.#model.recentHas(hash); }
 
     // Rows to render: the disk page snapshot plus, on page 0, a live tail of
@@ -106,6 +119,7 @@ export class TableCache {
     // active narrowing), and recompute the page count.
     noteIngest(hash, canonicalKey, isNewHash) {
         if (isNewHash) { this.#hashCount++; this.#cameIn++; }
+        for (const came of this.#reading) came.push([hash, canonicalKey]);
         const narrowFn = this.#deps.narrowFn();
         const wasInNarrow = this.#narrowSet?.has(hash) ?? false;
         if (this.#narrowHashes && narrowFn
@@ -152,7 +166,7 @@ export class TableCache {
 
     // Packets leave a finite Display window as it moves on. The count doesn't
     // notice: between loads it only grows. So ask the disk again. Returns the
-    // same as dropHashes. (The total of an active filter stays as it is.)
+    // same as dropHashes.
     async recount() {
         const seq = this.#loadSeq;
         await this.#model.flush();   // (writes what comes in meanwhile, too)
@@ -160,8 +174,41 @@ export class TableCache {
         if (seq !== this.#loadSeq) return false;   // a page load has counted meanwhile
         // (Packets that have come in while it was counting stay counted.)
         const gone = this.#hashCount - (n + this.#cameIn - before);
-        if (this.#filteredTotal != null) { this.#hashCount -= gone; return false; }
-        return this.dropHashes(gone);
+        if (this.#filteredTotal == null) return this.dropHashes(gone);
+        this.#hashCount -= gone;
+        await this.#dropExpired();
+        const listed = this.#listed();
+        if (seq !== this.#loadSeq || !listed) return false;   // (or a page load is making the list again)
+        this.#filteredTotal = listed.length;
+        this.#pageCount = Math.max(1, Math.ceil(this.#filteredTotal / this.#pageSize));
+        return this.#page > this.#pageCount - 1;
+    }
+
+    // What matches the active filters, newest first (null = no filter).
+    #listed() {
+        if (this.#narrowHashes && this.#textSet) return this.#narrowHashes.filter(h => this.#textSet.has(h));
+        return this.#narrowHashes ?? this.#textHashes;
+    }
+
+    // Take what has left the Display window out of the filters' lists. It is at
+    // their end, as the newest come first. (After Stop that window stands still,
+    // but Auto-remove goes on.)
+    async #dropExpired() {
+        const cutoff = this.#deps.displayCutoff(), deleted = Math.max(cutoff, this.#deps.deletedBefore());
+        if (!cutoff) return;
+        for (const [list, set] of [[this.#narrowHashes, this.#narrowSet], [this.#textHashes, this.#textSet]]) {
+            for (let left = list?.length; left;) {
+                const tail = await this.#model.getHashes(list.slice(-this.#pageSize));
+                let gone = 0;
+                for (; gone < tail.length; gone++) {
+                    const r = tail[tail.length - 1 - gone], firstSeen = this.#model.recentGet(r.hash)?.firstSeen ?? r.firstSeen;
+                    // (One that isn't on disk has been deleted, or not been saved yet.)
+                    if (firstSeen >= (r.firstSeen == null ? deleted : cutoff)) break;
+                    if (set.delete(r.hash)) list.pop();   // (another call may have done so meanwhile)
+                }
+                left = gone === tail.length && list.length < left ? list.length : 0;
+            }
+        }
     }
 
     // True (once) when the combined filter key (repeater narrowing + message
@@ -193,6 +240,17 @@ export class TableCache {
             keepStrongest(d.repeaters, newKey, e);
         }
         this.#rekeyCounts(oldKey, newKey);
+        this.#checkNarrowing(oldKey, newKey);
+    }
+
+    // Packets have got another label. If a filter takes one of the two and not the
+    // other, which packets match has to be looked up again: see narrowKeyChanged.
+    #checkNarrowing(...cols) {
+        const narrowFn = this.#deps.narrowFn(), msgFilter = this.#deps.msgFilter();
+        const row = col => ({ type: '', repeaters: new Map([[col, { rawId: col }]]) });
+        const differ = fits => cols.some(fits) && !cols.every(fits);
+        if ((narrowFn && differ(narrowFn)) || (msgFilter && differ(col => this.#deps.rowMatches(row(col), msgFilter))))
+            this.#narrowKeyApplied = '\x1f\x1f';
     }
 
     splitColumn(existingCol, collisionKey, movesToCollision) {
@@ -205,6 +263,7 @@ export class TableCache {
             moved = true;
         }
         if (moved && this.#page === 0) this.#recountFirstPage();
+        this.#checkNarrowing(existingCol, collisionKey);
     }
 
     #rekeyCounts(oldKey, newKey) {
@@ -226,24 +285,30 @@ export class TableCache {
     // Load one page from disk: the newest `pageSize` hashes (by firstSeen,
     // within the Display window) and all their observations, assembled into
     // recent-window-shaped entries so the renderer treats both sides the same.
+    // Resolves to false if a newer call has overtaken it.
     async loadPage(page, reset = false) {
-        if (!this.#model.ready) return;
+        if (!this.#model.ready) return false;
+        const seq = ++this.#loadSeq;
+        this.#failed = null;
+        this.#asked = page;
+        try { return await this.#loadPage(seq, page, reset); }
+        catch (e) { if (seq === this.#loadSeq) this.#failed = page; throw e; }
+        finally { if (seq === this.#loadSeq) this.#asked = null; }
+    }
+
+    async #loadPage(seq, page, reset) {
         // Callers fire loadPage without awaiting (pager clicks, the prune tick,
         // narrowing changes), so two loads can be in flight at once. Everything
         // is computed into locals and committed at the end only when this is
         // still the NEWEST call — otherwise an older, slower load finishing
         // last would overwrite the newer page (pager saying one page, snapshot
         // holding another).
-        const seq = ++this.#loadSeq;
+        // The underlying data may have changed (replay/import/prune/filter
+        // change) — any filter index is stale. (At once: a newer call relies on it.)
+        if (reset) this.#dropLists();
         await this.#model.flush();   // the page must include still-buffered packets
+        if (seq !== this.#loadSeq) return false;   // (an import changes many labels in a row)
         const boundary = Date.now(); // snapshot covers disk up to here (tail base)
-        if (reset) {
-            // The underlying data may have changed (replay/import/prune/filter
-            // change) — any filter index is stale.
-            this.#narrowHashes = this.#narrowSet = null;
-            this.#textHashes = this.#textSet = null;
-            this.#textIndexKey = null;
-        }
         const size = this.#pageSize;
         const winFrom = this.#deps.displayCutoff() || undefined;
         // Authoritative count from disk; between loads it is maintained in RAM
@@ -251,19 +316,17 @@ export class TableCache {
         const before = this.#cameIn, hashCount = await this.#model.countHashes(winFrom);
         const narrowKeyApplied = this.#deps.narrowKey() + '\x1f' + this.#deps.msgFilter();
         const narrowed = this.#deps.narrowFn() != null;
-        if (narrowed && !this.#narrowHashes) await this.#buildNarrowIndex();
+        if (!narrowed) this.#narrowHashes = this.#narrowSet = null;
+        else if (!this.#narrowHashes || this.#narrowIndexKey !== this.#deps.narrowKey()) await this.#buildNarrowIndex();
         const msgFilter = this.#deps.msgFilter();
         if (msgFilter && this.#textIndexKey !== msgFilter) await this.#buildTextIndex();
         if (!msgFilter) { this.#textHashes = this.#textSet = null; this.#textIndexKey = null; }
+        await this.#dropExpired();
+        if (seq !== this.#loadSeq) return false;
         // Effective hash list under the active filters. A concurrent filter
         // change can make an index build bail (leaving null); treat as empty —
         // the follow-up repaginate re-renders.
-        const narrowHashes = narrowed ? (this.#narrowHashes ?? []) : null;
-        const textSet = msgFilter ? (this.#textSet ?? new Set()) : null;
-        let listed = null;
-        if (narrowHashes && textSet) listed = narrowHashes.filter(h => textSet.has(h));
-        else if (narrowHashes)       listed = narrowHashes;
-        else if (textSet)            listed = msgFilter ? (this.#textHashes ?? []) : null;
+        const filtered = narrowed || !!msgFilter, listed = filtered ? this.#listed() ?? [] : null;
         const total = listed ? listed.length : hashCount;
         const pageCount = Math.max(1, Math.ceil(total / size));
         const pageNum = Math.min(Math.max(0, page), pageCount - 1);
@@ -271,8 +334,10 @@ export class TableCache {
             ? await this.#model.getHashes(listed.slice(pageNum * size, (pageNum + 1) * size))
             : await this.#model.pageHashes(pageNum * size, size, winFrom);
         const map = new Map();
-        for (const h of hashes) {
-            const obs = await this.#model.obsForHash(h.hash);
+        // (At once: one by one, each of them would wait for a portion of what is being deleted.)
+        const found = await Promise.all(hashes.map(h => this.#model.obsForHash(h.hash)));
+        for (const [i, h] of hashes.entries()) {
+            const obs = found[i];
             if (!obs.length) continue;
             const repeaters = new Map();
             let firstSeen = h.firstSeen ?? Infinity, lastSeen = 0;
@@ -291,12 +356,11 @@ export class TableCache {
         }
         // A newer loadPage started while this one was reading disk — drop this
         // result whole rather than committing a stale snapshot over the new one.
-        if (seq !== this.#loadSeq) return;
+        if (seq !== this.#loadSeq) return false;
         this.#hashCount = hashCount + this.#cameIn - before;   // (and what has come in meanwhile)
         this.#narrowKeyApplied = narrowKeyApplied;
-        if (!narrowed) this.#narrowHashes = this.#narrowSet = null;
-        this.#filteredTotal = listed ? total : null;
-        this.#pageCount = pageCount;
+        this.#filteredTotal = filtered ? this.#listed()?.length ?? 0 : null;   // (likewise)
+        this.#pageCount = Math.max(1, Math.ceil((this.#filteredTotal ?? this.#hashCount) / size));
         this.#page = pageNum;
         this.#pageData = map;
         this.#cacheAt = boundary;   // rows newer than this are the live tail
@@ -309,6 +373,30 @@ export class TableCache {
             for (const d of map.values()) for (const col of d.repeaters.keys()) counts.set(col, (counts.get(col) ?? 0) + 1);
             this.#firstPageColCounts = counts;
         }
+        return true;
+    }
+
+    // Forget the filters' lists, also one that is still being read.
+    #dropLists() {
+        this.#gen++;
+        this.#narrowHashes = this.#narrowSet = null;
+        this.#textHashes = this.#textSet = null;
+        this.#textIndexKey = null;
+    }
+
+    // Read a filter's list from disk. `scan` is given a function that tells whether
+    // the list has been dropped meanwhile. Resolves to the packets that have come in
+    // since the beginning, as [hash, column] (some of them may have been read, too);
+    // to null if the list isn't wanted any more: dropped, or `key()`, which stands
+    // for the filter, is another one now.
+    async #read(key, scan) {
+        const gen = this.#gen, wanted = key(), came = [], dropped = () => gen !== this.#gen;
+        this.#reading.add(came);
+        try {
+            await this.#model.flush();   // (what has come in before is on disk then)
+            if (!dropped()) await scan(dropped);
+        } finally { this.#reading.delete(came); }
+        return dropped() || key() !== wanted ? null : came;
     }
 
     // Which page a hash sits on under the current narrowing + message filter
@@ -345,7 +433,8 @@ export class TableCache {
         const matchByRawId = new Map();
         const firstHeard = new Map();   // hash → earliest matching obs time
         // Scan only the Display window — the pager shows nothing older anyway.
-        await this.#model.eachObs(this.#deps.displayCutoff() || -Infinity, Infinity, o => {
+        const came = await this.#read(this.#deps.narrowKey, dropped => this.#model.eachObs(this.#deps.displayCutoff() || -Infinity, Infinity, o => {
+            if (dropped()) return false;
             let ok = matchByRawId.get(o.rawId);
             if (ok === undefined) {
                 ok = narrowFn(this.#deps.resolveCol(o.rawId));
@@ -353,15 +442,16 @@ export class TableCache {
             }
             // eachObs iterates ascending time, so the first sighting is the earliest.
             if (ok && !firstHeard.has(o.hash)) firstHeard.set(o.hash, o.time);
-        });
+        }));
         // The narrowing changed while we scanned — our result is stale; don't
         // overwrite (or mislabel) the index the current selection is using.
-        if (builtForKey !== this.#deps.narrowKey()) return;
+        if (!came) return;
         this.#narrowHashes = [...firstHeard.entries()]
             .sort((a, b) => b[1] - a[1])
             .map(([h]) => h);
         this.#narrowSet = new Set(this.#narrowHashes);
         this.#narrowIndexKey = builtForKey;
+        for (const [h, col] of came) if (narrowFn(col) && !this.#narrowSet.has(h)) { this.#narrowHashes.unshift(h); this.#narrowSet.add(h); }
     }
 
     // Build the message-filter index: every hash whose ROW — type, meta, raw
@@ -378,20 +468,24 @@ export class TableCache {
         const builtFor = this.#deps.msgFilter();
         const winFrom = this.#deps.displayCutoff() || -Infinity;
         const shapes = new Map();   // hash → row shape for deps.rowMatches
-        await this.#model.eachHash(winFrom, h => {
-            shapes.set(h.hash, { type: h.type, meta: h.meta, firstSeen: h.firstSeen,
-                                 rawHex: null, repeaters: new Map() });
-        });
         const colOf = new Map();    // rawId → col (memoised; rawIds repeat heavily)
-        await this.#model.eachObs(winFrom === -Infinity ? -Infinity : winFrom, Infinity, o => {
-            const s = shapes.get(o.hash);
-            if (!s) return;
-            let col = colOf.get(o.rawId);
-            if (col === undefined) { col = this.#deps.resolveCol(o.rawId); colOf.set(o.rawId, col); }
-            if (!s.repeaters.has(col)) s.repeaters.set(col, { rawId: o.rawId });
-            if (!s.rawHex && o.rawHex) s.rawHex = o.rawHex;
+        const came = await this.#read(this.#deps.msgFilter, async dropped => {
+            await this.#model.eachHash(winFrom, h => {
+                if (dropped()) return false;
+                shapes.set(h.hash, { type: h.type, meta: h.meta, firstSeen: h.firstSeen,
+                                     rawHex: null, repeaters: new Map() });
+            });
+            await this.#model.eachObs(winFrom, Infinity, o => {
+                if (dropped()) return false;
+                const s = shapes.get(o.hash);
+                if (!s) return;
+                let col = colOf.get(o.rawId);
+                if (col === undefined) { col = this.#deps.resolveCol(o.rawId); colOf.set(o.rawId, col); }
+                if (!s.repeaters.has(col)) s.repeaters.set(col, { rawId: o.rawId });
+                if (!s.rawHex && o.rawHex) s.rawHex = o.rawHex;
+            });
         });
-        if (builtFor !== this.#deps.msgFilter()) return;   // stale — a newer filter owns the index
+        if (!came) return;   // stale — a newer filter owns the index
         const matched = [];
         for (const [hash, s] of shapes) {
             if (this.#deps.rowMatches(s, builtFor)) matched.push([hash, s.firstSeen ?? 0]);
@@ -400,6 +494,10 @@ export class TableCache {
         this.#textHashes = matched.map(([h]) => h);
         this.#textSet = new Set(this.#textHashes);
         this.#textIndexKey = builtFor;
+        for (const [h] of came) {
+            const row = !this.#textSet.has(h) && this.#model.recentGet(h);
+            if (row && this.#deps.rowMatches(row, builtFor)) { this.#textHashes.unshift(h); this.#textSet.add(h); }
+        }
     }
 
     // Reset to the empty state (Clear data), hash count included — so the
@@ -407,15 +505,15 @@ export class TableCache {
     // stale numbers until the follow-up wide-view rebuild recounts from the
     // (just-cleared) disk.
     clear() {
+        this.#loadSeq++;   // (what is still being read is gone)
+        this.#dropLists();
+        this.#failed = this.#asked = null;
         this.#pageData = new Map();
         this.#page = 0;
         this.#pageCount = 1;
         this.#hashCount = 0;
-        this.#narrowHashes = this.#narrowSet = null;
         this.#narrowIndexKey = '';
         this.#narrowKeyApplied = '\x1f';
-        this.#textHashes = this.#textSet = null;
-        this.#textIndexKey = null;
         this.#filteredTotal = null;
         this.#cacheAt = 0;
         this.#firstPageColCounts = new Map();

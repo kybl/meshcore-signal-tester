@@ -181,9 +181,10 @@ export function resolveColumn(rawId, columns, minPrecOf = () => undefined) {
         // Match at minPrec but conflict at full precision → split: ambiguous
         // (shorter-rawId) packets move to the collision key; the new rawId
         // becomes its own specific column.
+        // (First the new one: the split is counted by the columns there are.)
         const collisionKey = [existing, rawId].slice().sort().join('/');
-        split(existing, collisionKey);
         add(rawId);
+        split(existing, collisionKey);
         return { key: rawId, events };
     }
 
@@ -201,13 +202,13 @@ export function resolveColumn(rawId, columns, minPrecOf = () => undefined) {
         if (refined) {
             const newKey = collisionKeyOf(comps.map(c => c === refined ? rawId : c));
             if (newKey !== ck) { rename(ck, newKey); if (ck === dest) dest = newKey; }
-        } else if (rawPrec >= minCompPrec) {
+        } else if (rawPrec >= minCompPrec || !comps.some(c => idSuffix(c, rawPrec) === idSuffix(rawId, rawPrec))) {
             add(rawId);
             const newKey = collisionKeyOf([...comps, rawId]);
             if (newKey !== ck) { rename(ck, newKey); if (ck === dest) dest = newKey; }
             isNewSibling = true;
         }
-        // rawPrec < minCompPrec: short ambiguous id — dest unchanged.
+        // Otherwise a short id that fits one of them: ambiguous — dest unchanged.
     }
     return { key: isNewSibling ? rawId : dest, events };
 }

@@ -73,7 +73,9 @@ class MeshcoreService : Service() {
 
     override fun onDestroy() {
         running = false
-        try { wakeLock?.release() } catch (_: Exception) {}
+        // Awake for a moment longer: if it is a lost connection that ends the
+        // capture, the page is about to sound the alarm.
+        try { wakeLock?.acquire(5_000) } catch (_: Exception) {}
         wakeLock = null
         super.onDestroy()
     }

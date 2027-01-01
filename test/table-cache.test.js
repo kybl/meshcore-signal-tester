@@ -121,10 +121,43 @@ test('recount: packets that have left the Display window don\'t count any more',
     await t.loadPage(0, true);
     state.cutoff = 7;
     assert.equal(await t.recount(), false);
-    assert.deepEqual([t.hashCount, t.filterTotal, t.pageCount], [2, 4, 2]);
+    assert.deepEqual([t.hashCount, t.filterTotal, t.pageCount], [2, 0, 1]);
     comesIn('h10');
     assert.equal(await t.recount(), false);
     assert.equal(t.hashCount, 3);
+});
+
+test('recount after Stop: what Auto-remove has deleted leaves the list for the filter, what isn\'t saved yet stays', async () => {
+    const hashes = [6, 5, 4, 3, 2, 1].map(t => ({ hash: 'h' + t, firstSeen: t, type: 'Advert' }));
+    const recent = new Map(hashes.map(h => [h.hash, rowEntry(h.firstSeen)])), model = stubModel({ hashes, recent });
+    model.getHashes = async hs => hs.map(h => hashes.find(x => x.hash === h) ?? { hash: h });   // (as the store does)
+    const { state, deps } = makeDeps();
+    const t = new TableCache(model, { pageSize: 2, ...deps, deletedBefore: () => state.deleted });
+    state.cutoff = 1; state.deleted = 0; state.msgFilter = 'a';   // the window stands still from now on
+    await t.loadPage(2);
+    assert.deepEqual([t.filterTotal, t.pageCount, t.page], [6, 3, 2]);
+    hashes.splice(3); state.deleted = 4;
+    recent.set('h7', rowEntry(7)); t.noteIngest('h7', 'A', true);
+    assert.equal(await t.recount(), true, 'the last page is gone');
+    assert.deepEqual([t.filterTotal, t.pageCount], [4, 2]);
+});
+
+test('recount: while the list for the filter is being made again, its number stays', async () => {
+    const hashes = [5, 4, 3, 2, 1].map(t => ({ hash: 'h' + t, firstSeen: t, type: 'Advert' })), model = stubModel({ hashes });
+    const { state, deps } = makeDeps(), t = new TableCache(model, { pageSize: 2, ...deps });
+    state.cutoff = 1; state.msgFilter = 'advert';
+    await t.loadPage(2);
+    assert.deepEqual([t.filterTotal, t.pageCount, t.page], [5, 3, 2]);
+    const read = model.eachHash;
+    let release;
+    model.eachHash = async (...x) => { await new Promise(r => { release = r; }); return read(...x); };
+    const loading = t.loadPage(2, true);
+    await new Promise(r => setImmediate(r));
+    assert.equal(await t.recount(), false);
+    assert.deepEqual([t.filterTotal, t.pageCount], [5, 3]);
+    release();
+    await loading;
+    assert.deepEqual([t.filterTotal, t.pageCount, t.page], [5, 3, 2]);
 });
 
 test('recount: two at a time (Display and Auto-remove move on together) come to the same number', async () => {
@@ -148,6 +181,48 @@ test('loadPage: a packet that comes in while the page is being read is counted',
     model.pageHashes = async (offset, limit) => { t.noteIngest('h4', 'A', true); return hashes.slice(offset, offset + limit); };
     await t.loadPage(0);
     assert.equal(t.hashCount, 4);
+});
+
+test('loadPage: of many calls in a row (an import that changes labels) only the last one reads the disk', async () => {
+    const model = stubModel({ hashes: [{ hash: 'h1', firstSeen: 1 }], obs: new Map([['h1', [{ rawId: 'A', time: 1 }]]]) });
+    const count = model.countHashes, { deps } = makeDeps();
+    let reads = 0;
+    model.countHashes = async () => { reads++; return count(); };
+    const t = new TableCache(model, { pageSize: 2, ...deps });
+    const done = await Promise.all(Array.from({ length: 50 }, () => t.loadPage(0, true)));
+    assert.equal(reads, 1);
+    assert.deepEqual([done.at(-1), done.filter(Boolean).length, t.hasRow('h1')], [true, 1, true]);
+});
+
+test('loadPage: a page that couldn\'t be read is known, so that it is tried again', async () => {
+    const model = stubModel({ hashes: [4, 3, 2, 1].map(t => ({ hash: 'h' + t, firstSeen: t })) }), read = model.pageHashes, { deps } = makeDeps();
+    const t = new TableCache(model, { pageSize: 2, ...deps });
+    model.pageHashes = async () => { throw new Error('closed'); };
+    await assert.rejects(t.loadPage(1), /closed/);
+    assert.equal(t.failedPage, 1);
+    model.pageHashes = read;
+    await t.loadPage(t.failedPage, true);
+    assert.deepEqual([t.failedPage, t.page, t.hashCount], [null, 1, 4]);
+});
+
+test('nextPage: the page that is being read, until it is there', async () => {
+    const model = stubModel({ hashes: [6, 5, 4, 3, 2, 1].map(t => ({ hash: 'h' + t, firstSeen: t })) }), read = model.pageHashes, { deps } = makeDeps();
+    const t = new TableCache(model, { pageSize: 2, ...deps });
+    await t.loadPage(1);
+    const loading = t.loadPage(2);
+    assert.deepEqual([t.page, t.nextPage], [1, 2]);
+    const again = t.loadPage(t.nextPage, true);   // (something has changed meanwhile)
+    assert.deepEqual([await loading, await again, t.page, t.nextPage], [false, true, 2, 2]);
+    await t.loadPage(9);
+    assert.deepEqual([t.page, t.nextPage], [2, 2], 'there are no more');
+    model.pageHashes = async () => { throw new Error('closed'); };
+    await assert.rejects(t.loadPage(0));
+    assert.deepEqual([t.page, t.nextPage], [2, 0], 'it is still wanted');
+    model.pageHashes = read;
+    const late = t.loadPage(1);
+    t.clear();
+    assert.equal(t.nextPage, 0);
+    assert.equal(await late, false);
 });
 
 test('narrowKeyChanged fires once per key change', () => {
@@ -384,6 +459,54 @@ test('a live packet matching the filter joins the index and the pager', async ()
     assert.equal(t.filterTotal, 2, 'live match counted');
     assert.equal(t.pageCount, 2, 'pager grew');
     assert.equal(await t.pageOfHash('new'), 0, 'newest match pages first');
+});
+
+test('packets that come in while the list for a filter is being read are in it', async () => {
+    const hashes = [3, 2, 1].map(t => ({ hash: 'h' + t, firstSeen: t, type: 'Trace' })), recent = new Map();
+    const obs = new Map(hashes.map(h => [h.hash, [{ hash: h.hash, rawId: 'A', time: h.firstSeen }]]));
+    for (const filter of [{ narrow: c => c === 'A', narrowKey: 's:A' }, { msgFilter: 'trace' }]) {
+        const model = stubModel({ hashes, obs, recent }), read = model.eachObs, { state, deps } = makeDeps();
+        const t = new TableCache(model, { pageSize: 10, ...deps });
+        model.eachObs = async (...x) => {
+            await read(...x);
+            for (const [hash, col, type] of [['new', 'A', 'Trace'], ['other', 'B', 'Advert'], ['h3', 'A', 'Trace']]) {
+                recent.set(hash, { ...rowEntry(9, [col]), type });
+                t.noteIngest(hash, col, hash !== 'h3');
+            }
+        };
+        Object.assign(state, filter);
+        await t.loadPage(0, true);
+        assert.deepEqual([t.filterTotal, t.hashCount, await t.pageOfHash('new')], [4, 5, 0], JSON.stringify(filter));
+    }
+});
+
+test('a list for a filter that was being read when the Display window changed isn\'t used', async () => {
+    const hashes = [5, 4, 3, 2, 1].map(t => ({ hash: 'h' + t, firstSeen: t, type: 'Trace' }));
+    const obs = new Map(hashes.map(h => [h.hash, [{ hash: h.hash, rawId: 'A', time: h.firstSeen }]]));
+    for (const filter of [{ narrow: c => c === 'A', narrowKey: 's:A' }, { msgFilter: 'trace' }]) {
+        const model = stubModel({ hashes, obs }), read = model.eachObs, { state, deps } = makeDeps(), pause = () => new Promise(r => setImmediate(r));
+        const t = new TableCache(model, { pageSize: 10, ...deps });
+        Object.assign(state, filter, { cutoff: 4 });
+        let release;
+        model.eachObs = async (...x) => { await new Promise(r => { release = r; }); return read(...x); };
+        const short = t.loadPage(0, true);
+        await pause();
+        model.eachObs = read; state.cutoff = 0;
+        // (it ends while the next one counts)
+        model.countHashes = async () => { release(); for (let i = 0; i < 5; i++) await pause(); return 5; };
+        assert.deepEqual([await t.loadPage(0, true), await short, t.filterTotal], [true, false, 5], JSON.stringify(filter));
+    }
+});
+
+test('another label: the list for a filter is only made again if the filter takes one of the two', () => {
+    const { state, deps } = makeDeps(), t = new TableCache(stubModel(), { pageSize: 10, ...deps });
+    const again = (...cols) => { t.renameColumn(...cols); return t.narrowKeyChanged(); };
+    Object.assign(state, { narrow: c => c.startsWith('12'), narrowKey: 'f:12' });
+    t.narrowKeyChanged();
+    assert.deepEqual([again('12', '1234'), again('56', '5678'), again('12', '9912')], [false, false, true]);
+    Object.assign(state, { narrow: null, narrowKey: '', msgFilter: '34' });
+    t.narrowKeyChanged();
+    assert.deepEqual([again('12', '1234'), again('34', '3456'), again('56', '5678')], [true, false, false]);
 });
 
 test('clear() resets paging state including the hash count', async () => {

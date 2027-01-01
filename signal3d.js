@@ -7,10 +7,10 @@
 
 import * as THREE from 'three';
 import { MapControls } from './vendor/controls/MapControls.js?v=1';
-import { colsOverlap } from './column-key.js?v=3';
+import { colsOverlap } from './column-key.js?v=4';
 import { formatWhen } from './time-windows.js?v=5';
 import { lonLatToTile, tileToLatLon } from './geo.js?v=1';
-import { PhonePosition, MAX_ERROR_M } from './phone-position.js?v=2';
+import { PhonePosition, MAX_ERROR_M } from './phone-position.js?v=3';
 
 const PLANE_SIZE     = 100;   // world units, longest plane edge
 const MAX_HEIGHT     = 12;    // world units for strongest signal
@@ -199,6 +199,7 @@ export class Signal3DMap {
         this._mapMesh      = null;
         this._userMarker   = null;
         this._lastMapKey  = null;
+        this._dataBox     = null;   // what the map covers, as long as it shows more than repeaters
         this._cameraFit   = false;
         this._mapBusy     = false;
         this._overlayMesh  = null;
@@ -331,7 +332,7 @@ export class Signal3DMap {
         this.renderer.setSize(w, h, false);
 
         this.scene  = new THREE.Scene();
-        this.camera = new THREE.PerspectiveCamera(45, w / h, 0.05, 5000);
+        this.camera = new THREE.PerspectiveCamera(45, w / h, 0.05, 1e6);
         this.camera.position.set(70, 90, 110);
 
         this.controls = new MapControls(this.camera, canvas);
@@ -345,7 +346,15 @@ export class Signal3DMap {
         // Single finger = pan; two fingers = orbit/tilt (centroid) + pinch-zoom; twist = custom below
         this.controls.touches = { ONE: 1 /* PAN */, TWO: 3 /* DOLLY_ROTATE */ };
         this.controls.update();
+        const eye = new THREE.Vector3(), center = new THREE.Vector3();
         this.controls.addEventListener('change', () => {
+            // Rounding in OrbitControls (target.clampLength) can go on for ever, and a
+            // movement fades out for seconds after it can't be seen any more: an event
+            // for every picture. The timers below would never run out, and the sharp
+            // tiles and dots not come.
+            const eps = (1e-4 * this.controls.getDistance()) ** 2;   // (about a tenth of a pixel)
+            if (this.camera.position.distanceToSquared(eye) < eps && this.controls.target.distanceToSquared(center) < eps) return;
+            if (this._userDragging) this._userMoved = true;
             // While following, keep the orbit pivot at the framing height (user +
             // half a max-height spire); otherwise pin it to the ground plane. Skip
             // during a camera animation so its lerp drives the target height
@@ -359,6 +368,7 @@ export class Signal3DMap {
             // the map doesn't wait for a manual nudge to fetch tiles. Debounced and
             // gated by visibility inside _updateOverlay.
             this._scheduleOverlayUpdate();
+            eye.copy(this.camera.position); center.copy(this.controls.target);
         });
         this.controls.addEventListener('end', () => {
             clearTimeout(this._viewUpdateTimer);
@@ -380,7 +390,11 @@ export class Signal3DMap {
         // zoom) that leave the user's marker within the central third of the
         // view keep following active; only a gesture that pushes the marker out
         // of that dead zone disengages it (checked on gesture end).
-        this.controls.addEventListener('start', () => { this._camAnim = null; this._userDragging = true; });
+        this.controls.addEventListener('start', () => {
+            this._camAnim = null; this._userDragging = true;
+            // (The page is scaled on a computer and by Text size: the pointer moves in scaled pixels.)
+            this.controls.panSpeed = canvas.clientHeight / (canvas.getBoundingClientRect().height || canvas.clientHeight);
+        });
         this.controls.addEventListener('end', () => {
             this._userDragging = false;
             if (this._followUser && !this._followTargetInDeadZone()) this.setFollowUser(false);
@@ -439,6 +453,7 @@ export class Signal3DMap {
         this._ro = new ResizeObserver(() => this._resize());
         this._ro.observe(canvas);
 
+        canvas.addEventListener('webglcontextrestored', () => this.renderer.setClearColor(this._bgColor()));
         this._initInfoPanelEvents();
         this._startRenderLoop();
     }
@@ -683,9 +698,6 @@ export class Signal3DMap {
                 if (this._gpsReject === 0) this._phone.got(fix, window.__MESHCORE_NATIVE__ ? pos.timestamp : Date.now());
                 this._userLoc = { lat: fix.lat, lon: fix.lon, accuracy: fix.accuracy };
                 this._locationReady();   // swap the status text for the "Center on me" button
-                if (this.emptyEl && !this._rxPoints.length) {
-                    this.emptyEl.textContent = 'Waiting for data…';
-                }
                 this._scheduleMapUpdate();
                 this._updateUserMarker();
                 this._updateNavUi();
@@ -844,6 +856,7 @@ export class Signal3DMap {
         if (!el) return;
         const missing = !this._navLoc();
         el.classList.toggle('hidden', !missing);
+        if (!missing && this.emptyEl && !this._rxPoints.length) this.emptyEl.textContent = 'Waiting for data…';
         // Only the embedded ? icon opens the tip (consistent with the rest of
         // the app); it carries the per-source explanation key.
         if (missing) {
@@ -885,7 +898,8 @@ export class Signal3DMap {
     }
 
     // For un-merging a previously-promoted column. classifier(rawId) returns
-    // a new col to migrate the point to, or null/undefined to leave it.
+    // a new col to migrate the point to, or null/undefined to leave it. The
+    // column stays selected if it is; the host deselects one that has gone.
     splitPoints(oldCol, classifier) {
         let touched = false;
         // Same reasoning as renameCol: the wide-view disk layers are the render
@@ -902,10 +916,7 @@ export class Signal3DMap {
             }
         }
         if (touched) {
-            if (this._selectedCol === oldCol) {
-                this._selectedCol = null;
-                this._updateInfoPanel();
-            }
+            if (this._selectedCol === oldCol) this._updateInfoPanel();
             this._rebuildDots();
         }
     }
@@ -1035,8 +1046,11 @@ export class Signal3DMap {
         }
         // Nearest to the cursor wins; for dots overlapping on screen prefer the
         // front-most (the one visually on top).
+        // With a repeater selected, the dots of the others are hardly seen: they come second.
+        const sel = this._selectedCol;
+        const own = sel ? candidates.filter(c => colsOverlap(c.p.col, sel)) : [];
         let best = null;
-        for (const c of candidates) {
+        for (const c of own.length ? own : candidates) {
             if (!best) { best = c; continue; }
             if (Math.abs(c.d - best.d) <= TIE) { if (c.camDist < best.camDist) best = c; }
             else if (c.d < best.d) best = c;
@@ -1047,7 +1061,8 @@ export class Signal3DMap {
             // replaced with fresh objects on every disk push, so a re-click on
             // the same dot after a refresh never matched by identity and
             // re-selected instead of deselecting.
-            if (this._samePoint(this._clickedPoint, best.p)) return { newCol: null, clickedPt: null, camDist: best.camDist };
+            // (Unless the selection was ended or changed elsewhere since then.)
+            if (own.includes(best) && this._samePoint(this._clickedPoint, best.p)) return { newCol: null, clickedPt: null, camDist: best.camDist };
             return { newCol: best.p.col, clickedPt: best.p, camDist: best.camDist };
         }
         return { newCol: null, clickedPt: null, camDist: Infinity };
@@ -1127,10 +1142,17 @@ export class Signal3DMap {
 
     // ---- Static contact markers ----
 
+    // Called with every advert, too: most of them change nothing here.
     setStaticMarkers(markers) {
-        this._disposePins();
-        this._pins = markers || [];
-        if (this._pins.length && this.emptyEl) this.emptyEl.classList.add('hidden');
+        if (markers.length && this.emptyEl) this.emptyEl.classList.add('hidden');
+        if (JSON.stringify(markers) === JSON.stringify(this._pins)) return;
+        const shown = new Set(this._pins.map(m => m.pubKeyFullHex));
+        const others = markers.length !== shown.size || markers.some(m => !shown.has(m.pubKeyFullHex));
+        this._pins = markers;
+        // A map of nothing but repeaters goes to those chosen now.
+        if (markers.length && this._bbox().onlyPins) {
+            if (others) this.fitCamera(); else this._scheduleMapUpdate();
+        }
         this._rebuildPins();
     }
 
@@ -1284,7 +1306,7 @@ export class Signal3DMap {
     // ---- Map source ----
 
     clearPoints() {
-        this._viewExtent = null;
+        this.fitCamera();   // to what comes next
         this._rxPoints = [];
         this._outgoingPts = [];
         this._histPoints = null;
@@ -1624,10 +1646,18 @@ export class Signal3DMap {
         canvas.width  = nx * TILE_PX;
         canvas.height = ny * TILE_PX;
         const ctx = canvas.getContext('2d');
-        // Placeholder for missing/failed tiles: match the theme so it doesn't
-        // glare as a light block on the dark basemap.
-        ctx.fillStyle = this.isDarkMode() ? '#1a1a1a' : '#dfdfdf';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        // Placeholder for missing/failed tiles of the base map: match the theme so
+        // it doesn't glare as a light block. (A hole in the detail overlay shows
+        // the base map.)
+        if (withAttrib) {
+            ctx.fillStyle = this.isDarkMode() ? '#1a1a1a' : '#dfdfdf';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            // Better than that: what is shown now, until the tiles are here.
+            const now = this._tileBounds, pic = this._mapMesh?.material.map?.image, k = 2 ** (zoom - now?.zoom);
+            if (src.url && pic && k > 0.05 && k < 20) {
+                ctx.drawImage(pic, (now.x0 * k - x0) * TILE_PX, (now.y0 * k - y0) * TILE_PX, now.nx * k * TILE_PX, now.ny * k * TILE_PX);
+            }
+        }
 
         // "None" source: no imagery, just a plain theme-aware floor (no fetches,
         // no attribution).
@@ -1641,16 +1671,22 @@ export class Signal3DMap {
             return tex;
         }
 
-        let missing = [];
+        let missing = [], texture = null, used = true;
         for (let dx = 0; dx < nx; dx++) for (let dy = 0; dy < ny; dy++) missing.push([dx, dy]);
         const load = async () => {
             missing = (await Promise.all(missing.map(([dx, dy]) => new Promise(res => {
                 const img = new Image();
                 img.crossOrigin = 'anonymous';
-                img.onload  = () => { ctx.drawImage(img, dx * TILE_PX, dy * TILE_PX); res(null); };
+                img.onload  = () => {
+                    ctx.drawImage(img, dx * TILE_PX, dy * TILE_PX);
+                    if (texture) { attrib(); texture.needsUpdate = true; }   // (a late one)
+                    res(null);
+                };
                 img.onerror = () => res([dx, dy]);
                 img.src = src.url(zoom, x0 + dx, y0 + dy);
             })))).filter(Boolean);
+        };
+        const attrib = () => {
             if (!withAttrib) return;
             ctx.font = '11px system-ui, sans-serif';
             const tw = ctx.measureText(src.attrib).width;
@@ -1659,9 +1695,13 @@ export class Signal3DMap {
             ctx.fillStyle = '#333';
             ctx.fillText(src.attrib, canvas.width - tw - 6, canvas.height - 6);
         };
-        await load();
+        // A slow or dead connection must not hold up the map, dots and all: after a
+        // few seconds show what has come. The rest is added when it comes.
+        const loaded = load();
+        await Promise.race([loaded, new Promise(res => setTimeout(res, 4000))]);
+        attrib();
 
-        const texture = new THREE.CanvasTexture(canvas);
+        texture = new THREE.CanvasTexture(canvas);
         texture.colorSpace  = THREE.SRGBColorSpace;
         texture.minFilter   = THREE.LinearFilter;
         texture.anisotropy  = this.renderer.capabilities.getMaxAnisotropy();
@@ -1669,35 +1709,44 @@ export class Signal3DMap {
 
         // Tiles that couldn't be had (no signal, say) are asked for again, at
         // ever longer intervals up to an hour, as long as this map is in use.
-        let used = true;
         texture.addEventListener('dispose', () => { used = false; });
         const again = wait => {
             if (missing.length && wait < 3600e3) setTimeout(async () => {
                 if (!used) return;
                 if (!this._isMapVisible()) { again(wait); return; }
-                const before = missing.length;
                 await load();
-                if (used && missing.length < before) texture.needsUpdate = true;
                 again(2 * wait);
             }, wait);
         };
-        again(15000);
+        loaded.then(() => again(15000));
         return texture;
     }
 
-    _bbox() {
+    // The received packets that the map shows.
+    _shownPoints() {
         const cutoff = this._displayCutoff;
-        const source = this._histPoints ?? this._rxPoints;
-        const locs = source
-            .filter(p => (!cutoff || p.time >= cutoff) && (!this._filterFn || this._filterFn(p.col)))
-            .map(p => ({ lat: p.lat, lon: p.lon }));
+        return (this._histPoints ?? this._rxPoints)
+            .filter(p => (!cutoff || p.time >= cutoff) && (!this._filterFn || this._filterFn(p.col)));
+    }
+
+    _bbox() {
+        const locs = this._shownPoints().map(p => ({ lat: p.lat, lon: p.lon }));
         // Include the user's own position in the tile bbox when the marker is
-        // shown OR we're live-capturing — the latter keeps tiles under the user
-        // even if they've hidden their marker and are moving with no packets
-        // arriving. (When viewing a static import this is false, so a position
-        // somewhere else doesn't pull the map off the data.)
-        if (this._userLoc && (this._showMarker || this.isLiveCapture()))
+        // shown, when the map follows it, or when we're live-capturing — the last
+        // keeps tiles under the user even if they've hidden their marker and are
+        // moving with no packets arriving. (When viewing a static import none of it
+        // may be true, so a position somewhere else doesn't pull the map off the data.)
+        const byDevice = this._positionSource === 'device';
+        if (this._userLoc && (this._showMarker || (this._followUser && !byDevice) || this.isLiveCapture()))
             locs.push({ lat: this._userLoc.lat, lon: this._userLoc.lon });
+        if (this._deviceLoc && byDevice && (this._showDevice || this._followUser || this.isLiveCapture()))
+            locs.push(this._deviceLoc);
+        // Nothing at the moment, because of a filter, say: the map stays where it is.
+        const box = this._dataBox;
+        if (!locs.length && box) locs.push({ lat: box.minLat, lon: box.minLon }, { lat: box.maxLat, lon: box.maxLon });
+        // Nothing but repeaters to show ("Show all repeaters" before any position is known).
+        const onlyPins = !locs.length;
+        if (onlyPins) locs.push(...this._pins);
         if (!locs.length) return null;
         // The area the user zoomed out to see (corners), kept until the data
         // is cleared — so the base map covers it.
@@ -1710,7 +1759,7 @@ export class Signal3DMap {
             if (l.lon < minLon) minLon = l.lon;
             if (l.lon > maxLon) maxLon = l.lon;
         }
-        return { minLat, maxLat, minLon, maxLon };
+        return { minLat, maxLat, minLon, maxLon, onlyPins };
     }
 
     async _updateMap() {
@@ -1724,21 +1773,9 @@ export class Signal3DMap {
         this._mapPending = false;
         const bb = this._bbox();
         if (!bb) return;
-
-        // Save the camera's entire orientation in geography + absolute-height units
-        // so we can restore it exactly after the world coordinate system is rebuilt.
-        // Both camera eye and look-at target are saved as lat/lon; height is
-        // saved as absolute world units — the plane is always PLANE_SIZE wide so
-        // camera.y has a consistent meaning regardless of tile zoom level.
-        let savedCam = null;
-        if (this._tileBounds && this._planeDim) {
-            savedCam = {
-                targetLL: this._worldToLatLon(this.controls.target.x, this.controls.target.z),
-                eyeLL:    this._worldToLatLon(this.camera.position.x,  this.camera.position.z),
-                eyeY:     this.camera.position.y,
-                mpu:      this._metersPerUnit(),
-            };
-        }
+        // Until now it was a map of repeaters only: make a new one.
+        if (this._pinsMap && !bb.onlyPins) { this._pinsMap = false; this.fitCamera(); return; }
+        if (!bb.onlyPins) this._dataBox = bb;
 
         // Only pad when bbox has zero extent (single point) — otherwise the
         // +1 tile margin below already gives plenty of context, and bbox
@@ -1750,12 +1787,11 @@ export class Signal3DMap {
         if (maxLon === minLon) { minLon -= padLon / 2; maxLon += padLon / 2; }
 
         // Start from the current zoom so the world scale never changes unless
-        // the bbox genuinely can't fit within MAX_TILES_AXIS tiles at that level.
-        // Starting from 19 (the old approach) would eagerly drop zoom for any
-        // bbox that the current level can already accommodate. Sources that
-        // don't serve tiles all the way to z19 cap the starting level.
+        // the bbox genuinely can't fit within MAX_TILES_AXIS tiles at that level
+        // (or the map is to be made anew). Sources that don't serve tiles all the
+        // way to z19 cap the starting level.
         const srcMaxZoom = TILE_SOURCES[this._mapSource].maxZoom ?? 19;
-        const startZoom = Math.min(srcMaxZoom, this._tileBounds ? this._tileBounds.zoom : 19);
+        const startZoom = Math.min(srcMaxZoom, this._lastMapKey ? this._tileBounds.zoom : 19);
         const { zoom, tl, br } = this._fitZoomForBbox(minLon, maxLat, maxLon, minLat, startZoom);
 
         // Fixed 1-tile margin around the data bbox. A margin that scaled with the
@@ -1781,8 +1817,22 @@ export class Signal3DMap {
         }
 
         this._mapBusy = true;
+        this._fitAsked = false;
         try {
             const texture = await this._stitchTiles(sourceId, zoom, x0, y0, nx, ny, true);
+
+            // The view, to be restored in the new coordinates. (Only now: the user
+            // may have moved the map while the tiles were loading.)
+            const savedCam = this._tileBounds && {
+                targetLL: this._worldToLatLon(this.controls.target.x, this.controls.target.z),
+                targetY:  this.controls.target.y,
+                off:      this.camera.position.clone().sub(this.controls.target),
+                mpu:      this._metersPerUnit(),
+            };
+            const flight = this._camAnim;
+            this._camAnim = null;   // (it goes by the old coordinates)
+            // Is it to go to new data, and the user has got there already? Then leave the view.
+            if (savedCam && this._forceFit && this._userMoved && this._seesAll()) { this._cameraFit = true; this._forceFit = false; }
 
             const aspect = nx / ny;
             const planeW = aspect >= 1 ? PLANE_SIZE : PLANE_SIZE * aspect;
@@ -1798,6 +1848,7 @@ export class Signal3DMap {
             this._tileBounds  = { x0, y0, nx, ny, zoom };
             this._planeDim    = { w: planeW, h: planeH };
             this._lastMapKey = key;
+            this._pinsMap    = bb.onlyPins;
             this._applyZoomLimits();  // let zoom reach street level regardless of map extent
             this._removeOverlay();   // scale changed — overlay must be rebuilt
 
@@ -1807,42 +1858,74 @@ export class Signal3DMap {
             this._updateDeviceMarker();
             this._fitCameraOnce();         // no-op after the first tile load
 
-            // Restore the camera to the same geographic look-at point and eye position.
+            // Restore the camera to the same geographic look-at point, seen from the same angle.
             // Skipped when fitCamera() was called (e.g. after CSV import) — in that
             // case _fitCameraOnce() above has already centred the view on the data.
             if (savedCam && !this._forceFit) {
                 const newTarget = this._latLonToWorld(savedCam.targetLL.lat, savedCam.targetLL.lon);
-                const newEye    = this._latLonToWorld(savedCam.eyeLL.lat,    savedCam.eyeLL.lon);
-                if (newTarget && newEye) {
-                    // A base map grown for a zoomed-out view has more metres
-                    // per unit: keep the camera's real height, or the view
-                    // would jump further out on every growth step.
-                    const newMpu = this._metersPerUnit();
-                    const keepY = this._viewExtent && savedCam.mpu && newMpu
-                        ? savedCam.eyeY * savedCam.mpu / newMpu : savedCam.eyeY;
-                    this.controls.target.set(newTarget.x, 0, newTarget.z);
-                    this.camera.position.set(newEye.x, keepY, newEye.z);
+                if (newTarget) {
+                    // A base map that has grown has more metres per unit. A view the
+                    // user has chosen stays as far away as it was; one left alone
+                    // takes in more.
+                    const k = this._viewExtent || this._followUser || this._userMoved ? savedCam.mpu / this._metersPerUnit() : 1;
+                    this.controls.target.set(newTarget.x, savedCam.targetY * k, newTarget.z);
+                    this.camera.position.copy(this.controls.target).addScaledVector(savedCam.off, k);
                     this.controls.update();
+                    flight?.again();
                     // Recompute with the now-correct camera distance so ball sizes
                     // match what they were before the tile rebuild.
                     this._updateHeightScale();
                 }
             }
             this._forceFit = false;
+            // Asked for while the tiles were loading, maybe for other data: once more.
+            if (this._fitAsked) { const moved = this._userMoved; this.fitCamera(); this._userMoved = moved; }
+            this._scheduleOverlayUpdate(150);   // (the overlay was removed above)
         } finally {
             this._mapBusy = false;
         }
     }
 
+    // Are all the packets to be shown in the picture as it is now? (Their places on
+    // the map; with `tops`, the dots high above them as well.)
+    _seesAll(tops = false) {
+        this.camera.updateMatrixWorld();
+        const sees = (p, y) => {
+            const at = this._latLonToWorld(p.lat, p.lon).setY(y).project(this.camera);
+            return Math.abs(at.x) < 1 && Math.abs(at.y) < 1 && at.z < 1;
+        };
+        const up = this._rxPointsGroup.scale.y;
+        return this._shownPoints().every(p => sees(p, 0) && (!tops || sees(p, this._signalToHeight(p.snr) * up)));
+    }
+
     _fitCameraOnce() {
         if (this._cameraFit) return;
         const { w, h } = this._planeDim;
-        const r = Math.max(w, h);
-        this.camera.position.set(r * 0.4, r * 0.55, r * 0.6);
-        this.controls.target.set(0, 0, 0);
-        this.controls.update();
+        let r = Math.max(w, h), x = 0, z = 0;
+        const look = () => {
+            this.camera.position.set(x + r * 0.4, r * 0.55, z + r * 0.6);
+            this.controls.target.set(x, 0, z);
+            this.controls.update();
+            this._updateHeightScale();
+            // (Where it looks while it follows one's own position.)
+            if (this._followUser) { this.controls.target.y = this._followCenterY(); this.controls.update(); }
+        };
+        if (this._forceFit) {
+            // Onto the data. (The map may reach much further: to one's own position.)
+            let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
+            for (const p of this._shownPoints()) {
+                const at = this._latLonToWorld(p.lat, p.lon);
+                x0 = Math.min(x0, at.x); x1 = Math.max(x1, at.x); z0 = Math.min(z0, at.z); z1 = Math.max(z1, at.z);
+            }
+            if (x1 >= x0) {
+                x = (x0 + x1) / 2; z = (z0 + z1) / 2;
+                r = Math.min(r, Math.max(2 * (x1 - x0), 2 * (z1 - z0), 200 / this._metersPerUnit()));
+            }
+        }
+        look();
+        // (From further away if the map is higher than wide: it shows less at the sides.)
+        if (this._forceFit) for (let i = 0; i < 10 && !this._seesAll(true); i++) { r *= 1.15; look(); }
         this._cameraFit = true;
-        this._updateHeightScale();
     }
 
     // Force the camera to fit all current data on the next tile rebuild.
@@ -1850,6 +1933,12 @@ export class Signal3DMap {
     fitCamera() {
         this._cameraFit = false;
         this._forceFit  = true;
+        this._fitAsked  = true;
+        this._viewExtent = null;
+        this._dataBox    = null;
+        this._userMoved  = false;
+        this._lastMapKey = null;   // also if the map stays the same
+        this._scheduleMapUpdate();
     }
 
     // ---- Camera fly / turn animations ----
@@ -1868,8 +1957,10 @@ export class Signal3DMap {
     }
 
     // Drive a camera animation via a per-frame apply(easedProgress) closure.
-    _animate(apply, duration = 700) {
-        this._camAnim = { apply, start: performance.now(), duration };
+    // `again` starts it anew from where it is, for when a new base map has
+    // changed the coordinates.
+    _animate(apply, duration, again) {
+        this._camAnim = { apply, start: performance.now(), duration, again };
     }
 
     _stepCameraAnim() {
@@ -1927,7 +2018,7 @@ export class Signal3DMap {
             const toE = fromE.clone().add(new THREE.Vector3(target.x - fromT.x, 0, target.z - fromT.z));
             this.controls.target.lerpVectors(fromT, target, e);
             this.camera.position.lerpVectors(fromE, toE, e);
-        }, duration);
+        }, duration, () => this.flyToUser(450));
         return true;
     }
 
@@ -1958,6 +2049,7 @@ export class Signal3DMap {
         on = !!on;
         if (this._followUser === on) return;
         this._followUser = on;
+        if (on) this._scheduleMapUpdate();   // (it may be far away from the data)
         this.onFollowChange?.(on);
     }
 
@@ -2024,7 +2116,7 @@ export class Signal3DMap {
             this.camera.position.x = T.x + r * sinP * Math.cos(theta);
             this.camera.position.z = T.z + r * sinP * Math.sin(theta);
             this.camera.position.y = T.y + r * Math.cos(phi);
-        });
+        }, 700, () => this.faceLatLon(lat, lon));
         return true;
     }
 
@@ -2188,7 +2280,7 @@ export class Signal3DMap {
             const ocz = (nwPos.z + sePos.z) / 2;
 
             const geo  = new THREE.PlaneGeometry(oW, oH);
-            const mat  = new THREE.MeshBasicMaterial({ map: texture });
+            const mat  = new THREE.MeshBasicMaterial({ map: texture, alphaTest: 0.5 });   // (missing tiles are left out)
             const mesh = new THREE.Mesh(geo, mat);
             mesh.rotation.x = -Math.PI / 2;
             mesh.position.set(ocx, this._overlayY(), ocz);
@@ -2306,7 +2398,6 @@ export class Signal3DMap {
         // exactly like clicking an RX sphere).
         this._hitPoints = this._hitPoints.concat(sentAll);
 
-        this._rebuildPins();
         this._updatePerspUniforms();
     }
 

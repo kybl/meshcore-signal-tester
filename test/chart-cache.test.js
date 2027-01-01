@@ -115,12 +115,82 @@ test('zooming in: a packet that is still waiting to be saved is in the finer lay
     assert.equal(cache.renderPoints().length, 1);
 });
 
+for (const flushMidScan of [false, true]) {
+    test(`zoomed in up to now: packets that come in while the finer layer is read count once (timer flush mid-scan: ${flushMidScan})`, async () => {
+        const model = stubModel({ scanDelayMs: 20 }), at = Date.now();
+        model.flushMidScan = flushMidScan;
+        let zoom = { tMin: at - 20_000, tMax: at };
+        const cache = makeCache(model, { zoomWindow: () => zoom });
+        // (A bucket with several packets has three points, each with its count.)
+        const shown = () => { cache.derive(); return [...new Map(cache.renderPoints().map(p => [p.time, p.count])).values()].reduce((n, c) => n + c, 0); };
+        await cache.rebuildBase();
+        ingest(model, cache, Date.now() - 5000);
+        assert.equal(cache.zoomLeft, true);
+        const read = cache.rebuildZoomLayer();
+        assert.equal(cache.zoomLeft, false, 'not again while it is being read');
+        await new Promise(r => setTimeout(r, 5));
+        ingest(model, cache, Date.now());
+        await read;
+        ingest(model, cache, Date.now());
+        assert.equal(shown(), 3);
+        zoom = { tMin: at - 5000, tMax: at + 15_000 };        // it follows the time
+        assert.equal(cache.zoomLeft, false, 'the layer reaches further than the window');
+        zoom = { tMin: at + 5000, tMax: at + 25_000 };
+        assert.equal(cache.zoomLeft, true);
+        cache.clear();
+    });
+}
+
+test('zoomed in: a packet that comes in while the base is still being read is in the finer layer, too', async () => {
+    const model = stubModel(), now = Date.now(), zoom = { tMin: now - 20_000, tMax: now + 20_000 };
+    const cache = makeCache(model, { zoomWindow: () => zoom });
+    ingest(model, cache, now - 5000);
+    await new Promise(r => setTimeout(r, 20));   // (the base that this packet has asked for)
+    cache.dropLayers();                          // another Display window
+    const read = model.bucketObs.bind(model);
+    let go;
+    model.bucketObs = async (...a) => { await new Promise(r => { go = r; }); return read(...a); };
+    const base = cache.rebuildBase();
+    await new Promise(r => setTimeout(r, 5));
+    model.bucketObs = read;
+    await cache.rebuildZoomLayer();              // is there before the base
+    ingest(model, cache, now + 1000);
+    go(); await base;
+    cache.derive();
+    assert.equal(cache.renderPoints().reduce((s, p) => s + p.count, 0), 2);
+    assert.equal(total(cache), 2);
+});
+
+test('Clear data while the charts read the disk: nothing comes back', async () => {
+    const model = stubModel({ scanDelayMs: 20 });
+    ingest(model, { upsert() {} }, Date.now() - 5000);
+    const cache = makeCache(model), read = cache.rebuildBase();
+    await new Promise(r => setTimeout(r, 5));
+    cache.clear();
+    await read;
+    assert.equal(cache.hasBase, false);
+    assert.equal(cache.renderPoints().length, 0);
+});
+
 test('a short id that fits two longer ones is ambiguous, also if only the disk knows them', async () => {
     const model = stubModel(), columns = new ColumnModel({ displayId: id => id, onRename() {}, onSplit() {} });
     const cache = makeCache(model, { idPrecision: ColumnKey.idPrecision, seedColumn: id => columns.resolve(id) });
     for (const rawId of ['5E34', '5E12', '5E']) model.buffer({ time: Date.now() - 5000, rawId });
     await cache.rebuildBase();
     assert.deepEqual([...columns.list].sort(), ['5E12', '5E12/5E34', '5E34']);
+});
+
+test('rawIds: the ids that the packets of the Display window have come with', async () => {
+    const model = stubModel(), now = Date.now();
+    let cutoff = 0;
+    const cache = makeCache(model, { displayCutoff: () => cutoff });
+    assert.deepEqual([...cache.rawIds()], [], 'nothing has been read yet');
+    for (const [rawId, age] of [['5E12', 30_000], ['5E', 5000], ['5E', 4000]]) model.buffer({ time: now - age, rawId });
+    await cache.rebuildBase();
+    cache.upsert(now, 1, -90, 'A1');
+    assert.deepEqual([...cache.rawIds()].sort(), ['5E', '5E12', 'A1']);
+    cutoff = now - 10_000;
+    assert.deepEqual([...cache.rawIds()].sort(), ['5E', 'A1']);
 });
 
 test('a missing base is built again, once a second at most, also after the clock has been set back', async () => {

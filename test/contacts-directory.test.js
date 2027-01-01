@@ -34,6 +34,14 @@ test('byPrefix matches either component of a collision column', () => {
     assert.deepEqual(dir.byPrefix('direct'), []);
 });
 
+test('the names are in the order of the ids, not of their arrival', () => {
+    const { dir } = makeDir();
+    dir.put(C('5e220000', 'Valley'));
+    dir.put(C('5e110000', 'Hilltop'));
+    assert.equal(dir.nameForCol('5E11/5E22'), 'Hilltop / Valley');
+    assert.equal(dir.nameForCol('5E'), 'Hilltop / Valley');
+});
+
 test('nameForCol: single name, or "a / b" for a collision column', () => {
     const { dir } = makeDir();
     dir.put(C('12ab0000', 'Alpha'));
@@ -94,7 +102,7 @@ test('restore fills entries + per-device markers without re-persisting', async (
 test('clear wipes entries + marker and cancels a pending persist', async () => {
     const { dir, persisted } = makeDir();
     dir.put(C('aa00', 'One'));
-    dir.setLastmod('devA', 123);
+    dir.synced('devA', 123);
     dir.clear();
     assert.equal(dir.size, 0);
     assert.equal(dir.lastmodFor('devA'), 0);
@@ -104,12 +112,39 @@ test('clear wipes entries + marker and cancels a pending persist', async () => {
 
 test("sync marker is per companion: device A's marker is never sent to device B", () => {
     const { dir } = makeDir();
-    dir.setLastmod('devA', 1_700_000_000);
+    dir.synced('devA', 1_700_000_000);
     assert.equal(dir.lastmodFor('devA'), 1_700_000_000);
     assert.equal(dir.lastmodFor('devB'), 0, 'unknown companion → full sync');
     assert.equal(dir.lastmodFor(null), 0, 'companion not identified yet → full sync');
-    dir.setLastmod(null, 5);                 // no identity → not recorded anywhere
+    dir.synced(null, 5);                     // no identity → not recorded anywhere
     assert.equal(dir.lastmodFor('devB'), 0);
+});
+
+test('nothing newer came: the marker stays, but once a day the whole list is asked for again', async () => {
+    const H = 3600e3, T = 1_800_000_000_000, { dir, persisted } = makeDir();
+    dir.synced('devA', 777, T);                       // the whole list (asked with no marker)
+    dir.synced('devA', 0, T + 1 * H);
+    assert.equal(dir.lastmodFor('devA'), 777);
+    dir.synced('devA', 888, T + 20 * H);              // some newer ones: still no whole list
+    dir.synced('devA', 0, T + 23 * H);
+    assert.equal(dir.lastmodFor('devA'), 888);
+    await tick(1100);
+    const { dir: later } = makeDir();                 // the same after a restart of the app
+    later.restore(JSON.parse(JSON.stringify(persisted.at(-1))));
+    later.synced('devA', 0, T + 23.5 * H);
+    assert.equal(later.lastmodFor('devA'), 888);
+    later.synced('devA', 0, T + 25 * H);
+    assert.equal(later.lastmodFor('devA'), 0, 'a contact with an old time may have been missed');
+    later.synced('devA', 888, T + 26 * H);            // the whole list again
+    later.synced('devA', 0, T + 49 * H);
+    assert.equal(later.lastmodFor('devA'), 888);
+});
+
+test('a session saved before the times of whole lists were noted', () => {
+    const { dir } = makeDir();
+    dir.restore({ entries: [], lastmodByDevice: { devA: 777 } });
+    dir.synced('devA', 0);
+    assert.equal(dir.lastmodFor('devA'), 0);
 });
 
 test('a legacy single lastmod (no device) is dropped on restore, not applied to whoever connects', () => {

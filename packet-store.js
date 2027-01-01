@@ -310,6 +310,13 @@ export class PacketStore {
         }
     }
 
+    // Likewise, but a failure is passed on: to those who would take nothing for
+    // an answer, and can ask again.
+    async _readOrFail(storeName, fn, fallback) {
+        if (!this.db) return fallback;
+        return this._req(fn(this.db.transaction(storeName, 'readonly').objectStore(storeName)));
+    }
+
     // Run a readwrite transaction against `storeName`. `fn(store)` queues the
     // writes; the transaction is awaited to completion. Any failure (no db,
     // transaction/request error) routes through _onWriteError and resolves to
@@ -617,7 +624,7 @@ export class PacketStore {
     async bucketObs(fromTime, toTime, buckets) {
         if (!this.db) return { buckets: [], width: 1, lo: 0 };
         // Resolve the real span first so bucket width is sane even for "All".
-        const span = await this._obsSpan(fromTime, toTime);
+        const span = await this._span(fromTime, toTime);
         if (!span) return { buckets: [], width: 1, lo: 0 };
         const lo = Number.isFinite(fromTime) ? fromTime : span.min;
         const hi = Number.isFinite(toTime) ? toTime : span.max;
@@ -678,30 +685,33 @@ export class PacketStore {
         return { buckets: out, width, lo };
     }
 
-    /** min/max time present in obs within an optional range, or null if empty. */
+    /** min/max time present in obs within an optional range, or null if empty
+     *  (or if that couldn't be read). */
     async _obsSpan(fromTime, toTime) {
+        try { return await this._span(fromTime, toTime); } catch (_) { return null; }
+    }
+
+    async _span(fromTime, toTime) {
         if (!this.db) return null;
-        try {
-            return await new Promise((resolve, reject) => {
-                const tx = this.db.transaction('obs', 'readonly');
-                const idx = tx.objectStore('obs').index('time');
-                const range = this._timeRange(fromTime, toTime);
-                let min = null, max = null;
-                const lo = idx.openCursor(range, 'next');
-                lo.onsuccess = () => {
-                    const c = lo.result;
-                    if (c) min = c.value.time;
-                    const hiReq = idx.openCursor(range, 'prev');
-                    hiReq.onsuccess = () => {
-                        const c2 = hiReq.result;
-                        if (c2) max = c2.value.time;
-                        resolve(min == null ? null : { min, max });
-                    };
-                    hiReq.onerror = () => reject(hiReq.error);
+        return new Promise((resolve, reject) => {
+            const tx = this.db.transaction('obs', 'readonly');
+            const idx = tx.objectStore('obs').index('time');
+            const range = this._timeRange(fromTime, toTime);
+            let min = null, max = null;
+            const lo = idx.openCursor(range, 'next');
+            lo.onsuccess = () => {
+                const c = lo.result;
+                if (c) min = c.value.time;
+                const hiReq = idx.openCursor(range, 'prev');
+                hiReq.onsuccess = () => {
+                    const c2 = hiReq.result;
+                    if (c2) max = c2.value.time;
+                    resolve(min == null ? null : { min, max });
                 };
-                lo.onerror = () => reject(lo.error);
-            });
-        } catch (_) { return null; }
+                hiReq.onerror = () => reject(hiReq.error);
+            };
+            lo.onerror = () => reject(lo.error);
+        });
     }
 
     // ---- spatial downsampling (3D map) ------------------------------------
@@ -725,14 +735,16 @@ export class PacketStore {
     /** Spatially downsample obs in [from,to] onto a lat/lon grid of `cellMeters`
      *  cells, grouped by rawId. Keeps one representative per (rawId, cell): the
      *  strongest-RSSI observation, plus a count. Optionally clipped to bbox.
-     *  Output is bounded by (#cells × #rawIds), independent of input size. */
+     *  Output is bounded by (#cells × #rawIds), independent of input size.
+     *  `givenUp` tells when nobody wants the result any more: the reading ends. */
     // Aggregate positioned obs into per-repeater grid cells. `cellFn(lat, lon)`
     // returns the cell indices {gx, gy}; the caller (app.js) supplies the map
     // LOD binning (maplod.cellIndices) so cell definition lives in one place.
-    async gridObs(fromTime, toTime, cellFn, bbox = null) {
+    async gridObs(fromTime, toTime, cellFn, bbox = null, givenUp = null) {
         if (!this.db || typeof cellFn !== 'function') return [];
         const groups = new Map(); // `${rawId}|${gx}|${gy}` -> representative
         await this._eachPositioned(fromTime, toTime, bbox, r => {
+            if (givenUp?.()) return false;
             const { gx, gy } = cellFn(r.lat, r.lon);
             const key = r.rawId + '|' + gx + '|' + gy;
             let g = groups.get(key);
@@ -751,9 +763,10 @@ export class PacketStore {
     // ---- paginated table reads --------------------------------------------
 
     /** Count hash records, optionally only those first seen at/after `fromTime`
-     *  (the table's display window). */
+     *  (the table's display window). Rejects when that fails, as the other reads
+     *  for the table do. */
     async countHashes(fromTime) {
-        return this._read('hashes', os => {
+        return this._readOrFail('hashes', os => {
             const idx = os.index('firstSeen');
             return Number.isFinite(fromTime) ? idx.count(IDBKeyRange.lowerBound(fromTime)) : idx.count();
         }, 0);
@@ -763,25 +776,23 @@ export class PacketStore {
      *  optionally restricted to firstSeen >= fromTime. */
     async pageHashes(offset, limit, fromTime) {
         if (!this.db) return [];
-        try {
-            return await new Promise((resolve, reject) => {
-                const tx = this.db.transaction('hashes', 'readonly');
-                const idx = tx.objectStore('hashes').index('firstSeen');
-                const out = [];
-                let skipped = false;
-                const range = Number.isFinite(fromTime) ? IDBKeyRange.lowerBound(fromTime) : null;
-                const req = idx.openCursor(range, 'prev');
-                req.onsuccess = () => {
-                    const cur = req.result;
-                    if (!cur) { resolve(out); return; }
-                    if (offset > 0 && !skipped) { skipped = true; cur.advance(offset); return; }
-                    out.push(cur.value);
-                    if (out.length >= limit) { resolve(out); return; }
-                    cur.continue();
-                };
-                req.onerror = () => reject(req.error);
-            });
-        } catch (_) { return []; }
+        return new Promise((resolve, reject) => {
+            const tx = this.db.transaction('hashes', 'readonly');
+            const idx = tx.objectStore('hashes').index('firstSeen');
+            const out = [];
+            let skipped = false;
+            const range = Number.isFinite(fromTime) ? IDBKeyRange.lowerBound(fromTime) : null;
+            const req = idx.openCursor(range, 'prev');
+            req.onsuccess = () => {
+                const cur = req.result;
+                if (!cur) { resolve(out); return; }
+                if (offset > 0 && !skipped) { skipped = true; cur.advance(offset); return; }
+                out.push(cur.value);
+                if (out.length >= limit) { resolve(out); return; }
+                cur.continue();
+            };
+            req.onerror = () => reject(req.error);
+        });
     }
 
     /** Iterate every hash record ascending by firstSeen, optionally only
@@ -810,80 +821,84 @@ export class PacketStore {
      *  happen; defensive) yields a {hash}-only stub. */
     async getHashes(hashes) {
         if (!this.db || !hashes.length) return [];
-        try {
-            return await new Promise((resolve, reject) => {
-                const tx = this.db.transaction('hashes', 'readonly');
-                const os = tx.objectStore('hashes');
-                const out = new Array(hashes.length);
-                let pending = hashes.length;
-                hashes.forEach((h, i) => {
-                    const r = os.get(h);
-                    r.onsuccess = () => { out[i] = r.result ?? { hash: h }; if (--pending === 0) resolve(out); };
-                    r.onerror = () => reject(r.error);
-                });
+        return new Promise((resolve, reject) => {
+            const tx = this.db.transaction('hashes', 'readonly');
+            const os = tx.objectStore('hashes');
+            const out = new Array(hashes.length);
+            let pending = hashes.length;
+            hashes.forEach((h, i) => {
+                const r = os.get(h);
+                r.onsuccess = () => { out[i] = r.result ?? { hash: h }; if (--pending === 0) resolve(out); };
+                r.onerror = () => reject(r.error);
             });
-        } catch (_) { return hashes.map(h => ({ hash: h })); }
+        });
     }
 
     /** All observations of one hash (every path/repeater it arrived by). */
     async obsForHash(hash) {
-        return this._read('obs', os => os.index('hash').getAll(hash), [], r => r || []);
+        return this._readOrFail('obs', os => os.index('hash').getAll(hash), []);
     }
 
     // ---- maintenance ------------------------------------------------------
 
-    /** Delete obs and sent records older than `cutoff` (used for finite
-     *  Auto-remove, which truly deletes). hashes are left (cheap; orphans are
-     *  harmless and reused if the hash reappears). */
-    /** Delete observations/sent records older than `cutoff`, then hash records
-     *  left with no observations at all (otherwise the hashes store would grow
-     *  forever under a finite retention, inflating the table's page count and
-     *  yielding empty pages). Only hashes with firstSeen < cutoff can have
-     *  become empty, so the orphan check is bounded by what just expired — not
-     *  the whole store. Resolves to the number of hash records deleted. */
-    async pruneOlderThan(cutoff) {
-        if (!this.db || !Number.isFinite(cutoff)) return 0;
+    /** Delete observations/sent records older than `cutoff`, and with them the
+     *  hash records left with no observations at all (otherwise the hashes store
+     *  would grow forever under a finite retention, inflating the table's page
+     *  count and yielding empty pages). In portions, as everybody else has to
+     *  wait while a transaction is running, the packets to be saved as well.
+     *  Each is complete in itself: before the next one, `goOn` is asked whether
+     *  it is still wanted, and the page may be closed at any time. Resolves to
+     *  the number of hash records deleted. */
+    async pruneOlderThan(cutoff, goOn = () => true) {
+        if (!Number.isFinite(cutoff)) return 0;
+        const PORTION = 250, wanted = () => this.db && goOn();
+        const done = tx => new Promise((resolve, reject) => {
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+            tx.onabort = () => reject(tx.error);
+        });
+        // Deletes those of the hash records that no observation is left of, and
+        // notes them in `empty`.
+        const dropEmpty = (tx, hashes, empty) => {
+            const records = tx.objectStore('hashes'), obsByHash = tx.objectStore('obs').index('hash');
+            for (const hash of new Set(hashes)) {
+                const probe = obsByHash.getKey(hash);   // (of the first there is)
+                probe.onsuccess = () => { if (probe.result === undefined) { records.delete(hash); empty.push(hash); } };
+            }
+        };
+        let deletedHashes = 0;
         for (const store of ['obs', 'sent']) {
             try {
-                await new Promise((resolve, reject) => {
-                    const tx = this.db.transaction(store, 'readwrite');
-                    const idx = tx.objectStore(store).index('time');
-                    const req = idx.openCursor(IDBKeyRange.upperBound(cutoff, true));
+                for (let n = PORTION; n === PORTION && wanted();) {
+                    const tx = this.db.transaction(store === 'obs' ? ['obs', 'hashes'] : store, 'readwrite'), empty = [];
+                    const records = tx.objectStore(store);
+                    const req = records.index('time').getAll(IDBKeyRange.upperBound(cutoff, true), PORTION);
                     req.onsuccess = () => {
-                        const cur = req.result;
-                        if (!cur) return;
-                        cur.delete();
-                        cur.continue();
+                        n = req.result.length;
+                        for (const r of req.result) records.delete(r.seq);
+                        if (store === 'obs') dropEmpty(tx, req.result.map(r => r.hash), empty);
                     };
-                    tx.oncomplete = () => resolve();
-                    tx.onerror = () => reject(tx.error);
-                    tx.onabort = () => reject(tx.error);
-                });
+                    await done(tx);
+                    deletedHashes += empty.length;
+                }
             } catch (e) { console.warn(`PacketStore: prune ${store} failed:`, e); }
         }
-        let deletedHashes = 0;
+        // Those that a deletion by an older version has left, as it was interrupted.
         try {
-            await new Promise((resolve, reject) => {
-                const tx = this.db.transaction(['hashes', 'obs'], 'readwrite');
-                const obsByHash = tx.objectStore('obs').index('hash');
-                const req = tx.objectStore('hashes').index('firstSeen')
-                    .openCursor(IDBKeyRange.upperBound(cutoff, true));
+            // (`from`: those that have observations left stay, and are passed over.)
+            for (let size = PORTION, n = size, from = -Infinity; n === size && wanted();) {
+                const tx = this.db.transaction(['hashes', 'obs'], 'readwrite'), empty = [];
+                const req = tx.objectStore('hashes').index('firstSeen').getAll(IDBKeyRange.bound(from, cutoff, false, true), size);
                 req.onsuccess = () => {
-                    const cur = req.result;
-                    if (!cur) return;
-                    // getKey resolves to the first matching obs primary key, or
-                    // undefined when the hash has no observations left.
-                    const probe = obsByHash.getKey(cur.value.hash);
-                    probe.onsuccess = () => {
-                        if (probe.result === undefined) { cur.delete(); deletedHashes++; }
-                        cur.continue();
-                    };
-                    probe.onerror = (e) => { e.preventDefault(); cur.continue(); };
+                    const found = req.result, last = found[found.length - 1]?.firstSeen;
+                    n = found.length;
+                    if (n === size && last === from) n = size *= 2;   // all of one moment: look further
+                    from = last ?? from;
+                    dropEmpty(tx, found.map(r => r.hash), empty);
                 };
-                tx.oncomplete = () => resolve();
-                tx.onerror = () => reject(tx.error);
-                tx.onabort = () => reject(tx.error);
-            });
+                await done(tx);
+                deletedHashes += empty.length;
+            }
         } catch (e) { console.warn('PacketStore: prune hashes failed:', e); }
         return deletedHashes;
     }

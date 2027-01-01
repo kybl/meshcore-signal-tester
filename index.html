@@ -3,9 +3,20 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-    <title>MeshCore Signal Tester</title>
+    <title>MeshCore Signal Tester: live SNR, RSSI and a 3D signal map</title>
+    <!-- For search engines and link previews. Without a description Google quotes
+         the labels of buttons (see also data-nosnippet below), and without a name
+         for the site it takes the one of the whole domain. -->
+    <meta name="description" content="See which MeshCore repeaters you hear and how well: live SNR and RSSI in charts and on a 3D map. Connects to your radio by Bluetooth or USB. Free, nothing to install.">
+    <meta property="og:type" content="website">
+    <meta property="og:site_name" content="MeshCore Signal Tester">
+    <meta property="og:title" content="MeshCore Signal Tester: live SNR, RSSI and a 3D signal map">
+    <meta property="og:description" content="See which MeshCore repeaters you hear and how well: live SNR and RSSI in charts and on a 3D map. Connects to your radio by Bluetooth or USB. Free, nothing to install.">
+    <script type="application/ld+json">
+    { "@context": "https://schema.org", "@type": "WebSite", "name": "MeshCore Signal Tester", "url": "https://meshcore.kyblsoft.cz/" }
+    </script>
     <link rel="icon" type="image/svg+xml" href="logo.svg">
-    <link rel="stylesheet" href="style.css?v=200">
+    <link rel="stylesheet" href="style.css?v=201">
     <script>try{
         if(localStorage.getItem("theme")==="light")document.documentElement.classList.add("light-theme");
         const _s=localStorage.getItem("uiScale");
@@ -24,28 +35,28 @@
          mismatch silently downloads the file twice. The list is kept in sync
          by test/modulepreload.test.js (run `node --test` after changing any
          import or ?v= cache buster). -->
-    <link rel="modulepreload" href="app.js?v=513">
-    <link rel="modulepreload" href="capture-model.js?v=12">
-    <link rel="modulepreload" href="chart-cache.js?v=3">
+    <link rel="modulepreload" href="app.js?v=514">
+    <link rel="modulepreload" href="capture-model.js?v=13">
+    <link rel="modulepreload" href="chart-cache.js?v=4">
     <link rel="modulepreload" href="chart-zoom.js?v=1">
-    <link rel="modulepreload" href="column-key.js?v=3">
-    <link rel="modulepreload" href="column-model.js?v=4">
+    <link rel="modulepreload" href="column-key.js?v=4">
+    <link rel="modulepreload" href="column-model.js?v=5">
     <link rel="modulepreload" href="connection-state.js?v=7">
-    <link rel="modulepreload" href="contacts-directory.js?v=3">
-    <link rel="modulepreload" href="csv.js?v=8">
+    <link rel="modulepreload" href="contacts-directory.js?v=4">
+    <link rel="modulepreload" href="csv.js?v=9">
     <link rel="modulepreload" href="device-position.js?v=3">
     <link rel="modulepreload" href="frame.js?v=2">
     <link rel="modulepreload" href="geo.js?v=1">
-    <link rel="modulepreload" href="map-cache.js?v=6">
+    <link rel="modulepreload" href="map-cache.js?v=7">
     <link rel="modulepreload" href="maplod.js?v=4">
-    <link rel="modulepreload" href="packet-store.js?v=29">
-    <link rel="modulepreload" href="phone-position.js?v=2">
+    <link rel="modulepreload" href="packet-store.js?v=30">
+    <link rel="modulepreload" href="phone-position.js?v=3">
     <link rel="modulepreload" href="radio-finder.js?v=1">
     <link rel="modulepreload" href="radio-presets.js?v=3">
-    <link rel="modulepreload" href="selection-model.js?v=1">
-    <link rel="modulepreload" href="signal3d.js?v=171">
+    <link rel="modulepreload" href="selection-model.js?v=2">
+    <link rel="modulepreload" href="signal3d.js?v=172">
     <link rel="modulepreload" href="storage.js?v=1">
-    <link rel="modulepreload" href="table-cache.js?v=7">
+    <link rel="modulepreload" href="table-cache.js?v=8">
     <link rel="modulepreload" href="time-windows.js?v=5">
     <link rel="modulepreload" href="vendor/meshcore-decoder.js?v=6">
     <link rel="modulepreload" href="vendor/three.module.js?v=1">
@@ -102,7 +113,7 @@
                 </div>
             </div>
     </header>
-    <div class="container">
+    <div class="container" data-nosnippet>
         <main>
             <div id="repeaterNotice" class="repeater-notice hidden">
                 <button id="repeaterNoticeClose" class="repeater-notice-close" aria-label="Dismiss">✕</button>
@@ -458,7 +469,7 @@
             <div class="help-section-title">Key concepts</div>
             <div class="help-dl">
                 <div class="help-dt">Repeater</div>
-                <div class="help-dd"><b>direct</b> means a flood-routed packet was received at the first hop — no intermediate repeater. Otherwise the ID shown is the last mesh node that forwarded the packet toward your device.</div>
+                <div class="help-dd"><b>direct</b> means a flood-routed packet was received at the first hop — no intermediate repeater. Otherwise the ID shown is the last mesh node that forwarded the packet toward your device. Packets sent along a fixed route (instead of flooded) don't tell who forwarded them, so they are left out, except for traces.</div>
 
                 <div class="help-dt">SNR</div>
                 <div class="help-dd">Signal-to-Noise Ratio in dB. Positive = signal is above the noise floor. LoRa can decode even at negative SNR (down to about −20 dB).</div>
@@ -473,7 +484,7 @@
 
             <div class="help-section-title">Selecting and filtering repeaters</div>
             <p>Click any repeater row in <b>Seen Repeaters</b>, a column header in <b>Received Packets</b>, a dot in the <b>3D map</b>, or a dot in the <b>charts</b> to select that repeater. The selection dims all other repeaters across every view simultaneously. A notice appears top-right with options to filter to that repeater only or deselect. Click the same item again to deselect. Clicking a dot in the charts also opens that packet's row in <b>Received Packets</b>.</p>
-            <p>Use <b>Filter repeaters</b> to restrict all views to one or more repeaters by ID prefix (comma-separated). Filtering is more persistent than selection — it stays active until you clear it. While a filter is active, a notice top-right shows which repeater is filtered and lets you clear it.</p>
+            <p>Use <b>Filter repeaters</b> to restrict all views to one or more repeaters by ID prefix (comma-separated). Filtering is more persistent than selection — it stays active until you clear it. While a filter is active, a bar at the top of the window shows which repeater is filtered and lets you clear it.</p>
 
             <div class="help-section-title">Repeater ID prefix resolution</div>
             <p>Path IDs can arrive as 1–3 byte prefixes of the full 4-byte node ID. The app resolves them progressively:</p>
@@ -539,6 +550,21 @@
         </div>
     </div>
 
-    <script type="module" src="app.js?v=513"></script>
+    <script type="module" src="app.js?v=514"></script>
+    <script>
+        // If the modules can't be loaded, no button works. Say so. (They need
+        // class static blocks, used by the decoder: Chrome or Android System
+        // WebView 94, Safari 16.4.)
+        window.addEventListener('load', function () {
+            if (window.__mcApp) return;
+            var chrome = /Chrome\/(\d+)/.exec(navigator.userAgent), note = document.createElement('p');
+            note.className = 'cannot-start';
+            note.textContent = chrome && chrome[1] < 94
+                ? (window.AndroidScreen ? 'This app needs version 94 or newer of "Android System WebView"' : 'This page needs version 94 or newer of the browser')
+                    + '. This device has version ' + chrome[1] + '. Please update it.'
+                : "The app couldn't start. Please reload the page. If that doesn't help, update the browser.";
+            document.body.insertBefore(note, document.body.firstChild);
+        });
+    </script>
 </body>
 </html>

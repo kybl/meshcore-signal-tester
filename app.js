@@ -1,22 +1,22 @@
 // MeshCore Signal Tester Application
 import { MeshCoreDecoder, Utils } from './vendor/meshcore-decoder.js?v=6';
-import { Signal3DMap } from './signal3d.js?v=171';
-import { CaptureModel } from './capture-model.js?v=12';
-import { PacketStore } from './packet-store.js?v=29';
-import { TableCache } from './table-cache.js?v=7';
-import { ChartCache } from './chart-cache.js?v=3';
-import { MapCache } from './map-cache.js?v=6';
+import { Signal3DMap } from './signal3d.js?v=172';
+import { CaptureModel } from './capture-model.js?v=13';
+import { PacketStore } from './packet-store.js?v=30';
+import { TableCache } from './table-cache.js?v=8';
+import { ChartCache } from './chart-cache.js?v=4';
+import { MapCache } from './map-cache.js?v=7';
 import { TimeWindows, formatWhen, formatWhenMs } from './time-windows.js?v=5';
-import { ContactsDirectory } from './contacts-directory.js?v=3';
-import { SelectionModel } from './selection-model.js?v=1';
-import { ColumnModel } from './column-model.js?v=4';
+import { ContactsDirectory } from './contacts-directory.js?v=4';
+import { SelectionModel } from './selection-model.js?v=2';
+import { ColumnModel } from './column-model.js?v=5';
 import { ConnectionState, ReconnectController } from './connection-state.js?v=7';
 import { DevicePosition, GPS_COMMAND, gpsReplyText, gpsNote, isGpsStale } from './device-position.js?v=3';
 import { RADIO_QUESTION, radiosIn } from './radio-finder.js?v=1';
 import { matchRadioPreset, formatRadioConfig, parseApiPresets, setActivePresets, PRESETS_CONFIG_URL } from './radio-presets.js?v=3';
-import { buildCsv, parseCsv } from './csv.js?v=8';
+import { buildCsv, parseCsv, receptionKey, savedHashes } from './csv.js?v=9';
 import { Store } from './storage.js?v=1';
-import * as ColumnKey from './column-key.js?v=3';
+import * as ColumnKey from './column-key.js?v=4';
 import { extractFrames } from './frame.js?v=2';
 import * as ChartZoom from './chart-zoom.js?v=1';
 
@@ -83,9 +83,14 @@ const BLE_OPTIONAL_SERVICES = [NUS_SERVICE, '0000180f-0000-1000-8000-00805f9b34f
 // flash for 2–3 s — the worst moment to renew the subscription.
 const BLE_SILENCE_MS = 5000;
 
-// Frames from a companion that carry a received packet (see handlePayload):
-// 0x84 raw LoRa data, 0x88 RX log, 0x89 trace data, 0x8e control data.
-const PACKET_PUSHES = new Set([0x84, 0x88, 0x89, 0x8e]);
+// Frames from a companion that carry a received packet (see _handlePacketFrame):
+// 0x88 RX log, 0x89 trace data, 0x8e control data.
+const PACKET_PUSHES = new Set([0x88, 0x89, 0x8e]);
+
+// RSSI (dBm) from the one signed byte a radio sends. No packet arrives with more
+// than 0 dBm: a value that looks like it is one below -128, which an SX1276 gives
+// at the edge of its range.
+const rssiOf = byte => byte && byte - 256;
 
 // Inner padding (px) of the SVG signal charts: left (y-axis labels), right,
 // top, bottom (x-axis labels). Shared by render, click hit-testing and tooltip.
@@ -156,11 +161,12 @@ class MeshCoreApp {
         // its GPS fix is — see device-position.js.
         this.devicePos = new DevicePosition({
             now:          () => Date.now(),
-            // Never while contacts are being fetched: re-issuing APP_START
-            // mid-stream disrupts the companion's contact dump and stalls it.
+            // Never while contacts are being fetched, by us or by another program
+            // connected to the same radio: re-issuing APP_START mid-stream
+            // disrupts the companion's contact dump and stalls it.
             // Nor while still connecting: that asks for what it needs itself.
             canAsk:       () => this.conn.mode === 'companion' && this.conn.established && this._canSend()
-                                && !this._contactsFetchActive && !this._toolBusy,
+                                && !this._contactsFetchActive && !this._contactsReceiving && !this._toolBusy,
             wantsGps:     () => this._locSource === 'device' && this._companionCli(),
             sendPosition: () => { this.sendAppStart().catch(() => {}); },
             sendGps:      () => { this._sendFrame(this._cliFrame(GPS_COMMAND)).catch(() => {}); },
@@ -213,6 +219,7 @@ class MeshCoreApp {
         this._selShowMore = false;
         this._filterShowMore = false;
         this._mapPins = new Set(); // pubKeyFullHex of contacts pinned to 3D map
+        this._noticeHtml = {};     // what the notices contain (see _updateCornerNotices)
         this._useAbbreviatedTypes = false;
         this._tooltipPinned = false;
         this._snrShowIncoming = true;
@@ -250,12 +257,15 @@ class MeshCoreApp {
         // — its state is private there; app-level concerns are injected.
         // The repeater selection + filter (the two competing narrowings, their
         // precedence and the filter-matching semantics) live in SelectionModel.
-        this.selection = new SelectionModel({ displayId: id => this.displayId(id) });
+        this.selection = new SelectionModel({ displayId: id => this.displayId(id), columns: () => this.columns });
+        this._filterApplied = '';   // what the filter stood for when the views were drawn with it
+        this._filterMoved = false;  // it has stood for something else since, if only for a moment
         // The stateful column system (ordered list, per-column session stats,
         // colour seeds, and the add/rename/split lifecycle) lives in ColumnModel;
         // view-side retagging happens in the two hooks below.
         this.columns = new ColumnModel({
             displayId: id => this.displayId(id),
+            onAdd:     () => this._markersChanged(),
             onRename:  (oldKey, newKey) => this._onColumnRename(oldKey, newKey),
             onSplit:   (existingCol, collisionKey, prec) => this._onColumnSplit(existingCol, collisionKey, prec),
         });
@@ -265,6 +275,7 @@ class MeshCoreApp {
             narrowFn:      () => this.selection.narrowFn(),
             narrowKey:     () => this.selection.narrowKey(),
             displayCutoff: () => this.windows.displayCutoff(),
+            deletedBefore: () => isFinite(this.windows.retentionMs) ? Date.now() - this.windows.retentionMs : 0,   // (see cleanup)
             // The message filter narrows pages disk-wide, like the repeater
             // filter: TableCache builds an index of matching hashes and pages
             // over it. Matching semantics live in ONE place, _rowMatchesFilter,
@@ -285,8 +296,13 @@ class MeshCoreApp {
                 try { this.columns.resolve(rawId); } finally { this._seeding = false; }
             },
             onDerived:       () => this._scheduleChartRender(),
-            // (The map may have taken its labels before the columns were seeded.)
-            afterBaseBuild:  () => { this._restoreRepStatsFromBase(); this.mapCache.schedulePush(); },
+            // (The map may have taken its labels before the columns were seeded, and
+            // Seen Repeaters has the numbers of the base.)
+            afterBaseBuild:  () => {
+                if (this._pruneDue) this._rebuildAfterPrune(); else this._restoreRepStatsFromBase();
+                if (this._replayed) this._scheduleLiveRender();
+                this.mapCache.schedulePush();
+            },
         });
         // The 3D map's spatial cell cache (base + detail layers, live upserts,
         // the density-driven LOD refresh) lives in MapCache.
@@ -301,7 +317,7 @@ class MeshCoreApp {
         this.contacts = new ContactsDirectory({
             ready:          () => this.model.ready,
             persist:        payload => this.model.setKV('contacts', payload),
-            onCountChanged: () => this._updateContactsCount(),
+            onCountChanged: () => { this._updateContactsCount(); this._markersChanged(); },
         });
 
         this.initUI();
@@ -340,12 +356,12 @@ class MeshCoreApp {
             // could leave a gap if the last packet arrived a while ago.
             if (!this.windows.frozenAt) {
                 this.windows.frozenAt = (this._lastDataTime || Date.now()) + 1000;
+                this._scheduleChartRender();   // (the right edge goes back to there)
                 // A zoom that has moved on with the time goes back there, too, and
                 // so does one that would show nothing.
                 const z = this._chartZoom, late = z && (this._chartFollowLive || z.tMin >= this.windows.frozenAt) ? z.tMax - this.windows.frozenAt : 0;
                 if (late > 0) {
                     this._chartZoom = { tMin: z.tMin - late, tMax: z.tMax - late };
-                    this._scheduleChartRender();
                     this._scheduleChartCacheRefresh();
                 }
             }
@@ -425,7 +441,7 @@ class MeshCoreApp {
 
     // Move everything that depends on the current time, every 2 s.
     _tick() {
-        if (!this.windows.frozenAt) { this._advanceLiveZoom(); this._scheduleChartRender(); }
+        if (!this.windows.frozenAt) { this._advanceLiveZoom(); if (this._axisMoved()) this._scheduleChartRender(); }
         // The first tick of a new day: the times shown so far are yesterday's
         // now and need their date (see formatWhen).
         const today = new Date().toDateString();
@@ -450,12 +466,16 @@ class MeshCoreApp {
                 changed = true;
             }
         }
-        if (changed) {
-            this._renderRepTable();
-            this._renderMsgTable();
-        }
+        if (changed) this._redrawTables();
         this._updateStats();
         this._updateLocSourceWarning();
+    }
+
+    // Has the time axis moved by half a pixel since the charts were drawn? Over a
+    // day that takes a minute, and drawing so many points is slow on a phone.
+    _axisMoved() {
+        const w = this._lastChartWindow, px = this.rssiChartSvg?.clientWidth || 600;
+        return !w || Math.abs(Date.now() - w.tMax) >= (w.tMax - w.tMin) / px / 2;
     }
 
     // True while the page is hidden (screen off, another app or tab in front):
@@ -559,6 +579,12 @@ class MeshCoreApp {
             });
         }
 
+        // See _tablesHeld.
+        for (const body of [this.msgTableBody, this.repTableBody, this.msgTableHead]) body?.addEventListener('pointerdown', () => { this._tablePressed = performance.now(); });
+        for (const ev of ['click', 'pointercancel', 'dragend']) document.addEventListener(ev, () => { this._tablePressed = null; }, true);
+        document.addEventListener('selectionchange', () => { this._markedAt = performance.now(); });
+        document.addEventListener('pointerdown', e => { if (!e.target.closest?.('tr.detail-row')) this._markedAt = null; }, true);
+
         let _resizeTimer;
         window.addEventListener('resize', () => {
             clearTimeout(_resizeTimer);
@@ -587,6 +613,8 @@ class MeshCoreApp {
         bindChartTooltip(this.snrChartSvg,  'snr');
         // Click the infobox itself to dismiss it.
         this.tooltip?.addEventListener('click', () => this.hideChartTooltip(true));
+        // (It opens at the first click of a double-click and may lie under the second.)
+        this.tooltip?.addEventListener('dblclick', e => { e.preventDefault(); this._onChartDblClick(); });
 
         const snrInCb  = document.getElementById('snrShowIncoming');
         const snrOutCb = document.getElementById('snrShowOutgoing');
@@ -709,6 +737,7 @@ class MeshCoreApp {
         this._updateHideSelectOptions();
 
         document.getElementById('clearDataBtn')?.addEventListener('click', () => {
+            if (this._cantClear()) return;
             if (!confirm('Delete all captured data? This cannot be undone.')) return;
             this._clearAllData();
         });
@@ -975,10 +1004,25 @@ class MeshCoreApp {
         // their 100vh at the scale factor). Re-parent them to <html> (never
         // transformed) so they stay truly viewport-fixed. The modal overlays
         // (help / WiFi / alarms) hit the same trap, so include them.
-        for (const id of ['filterNotice', 'selNotice', 'helpModal', 'wifiModal', 'disconnectAlarm', 'saveAlarm']) {
+        for (const id of ['filterNotice', 'selNotice', 'helpModal', 'wifiModal', 'disconnectAlarm', 'saveAlarm', 'loadingModal']) {
             const el = document.getElementById(id);
             if (el) document.documentElement.appendChild(el);
         }
+        // While the map fills the screen, only what is inside it can be seen.
+        document.addEventListener('fullscreenchange', () => {
+            for (const id of ['disconnectAlarm', 'saveAlarm', 'loadingModal']) (document.fullscreenElement ?? document.documentElement).append(document.getElementById(id));
+        });
+        // The filter bar lies at the top of the window: make room for it, or it
+        // covers the buttons there, which can't be scrolled any further down. Nor
+        // should it or the other notice lie over what the page is scrolled to.
+        const notices = ['filterNotice', 'selNotice'].map(id => document.getElementById(id));
+        const makeRoom = new ResizeObserver(() => {
+            this._barHeight = notices[0].offsetHeight;
+            const page = document.documentElement.style;
+            page.paddingTop = this._barHeight ? `calc(${this._barHeight}px - var(--inset-top))` : '';
+            page.scrollPaddingTop = Math.max(...notices.map(n => n.getBoundingClientRect().bottom)) + 'px';
+        });
+        for (const n of notices) if (n) makeRoom.observe(n);
         document.getElementById('filterNoticeClear')?.addEventListener('click', () => {
             this.selection.setFilterTerms([]);
             const inp = document.getElementById('repFilter');
@@ -1062,7 +1106,8 @@ class MeshCoreApp {
         let startY = 0, startH = 0;
         const onMove = e => {
             const cy = e.touches ? e.touches[0].clientY : e.clientY;
-            target.style.height = Math.max(minHeight, Math.min(window.innerHeight - 80, startH + cy - startY)) + 'px';
+            const scale = target.getBoundingClientRect().height / target.offsetHeight || 1;
+            target.style.height = Math.max(minHeight, Math.min(window.innerHeight / scale - 80, startH + (cy - startY) / scale)) + 'px';
         };
         const onUp = () => {
             document.removeEventListener('mousemove', onMove);
@@ -1322,7 +1367,7 @@ class MeshCoreApp {
             'keepscreen':
                 'This could be necessary in a mobile browser to keep collection running — when the screen turns off, the browser suspends JavaScript and stops capturing. In the Android app, collection runs in a background service so the screen can be off without losing data — unless the system\'s battery optimization is active and kills the service. Setting is remembered across sessions.',
             'repeater':
-                '"direct" = flood-routed packet received at first hop. Otherwise the ID of the last forwarding repeater. Click a row to select that repeater — dims others in all views (charts, Received packets, 3D map); click again to deselect. Click a column header to sort by that field; click again to reverse. See "Help" → Repeater ID prefix resolution for how partial IDs and collision labels work.',
+                'The repeaters heard within the Display window, with the number of packets (RX) and the best values (Max) of that time. "direct" = flood-routed packet received at first hop. Otherwise the ID of the last forwarding repeater. Click a row to select that repeater — dims others in all views (charts, Received packets, 3D map); click again to deselect. Click a column header to sort by that field; click again to reverse. See "Help" → Repeater ID prefix resolution for how partial IDs and collision labels work.',
             'chart-snr':
                 'Click a dot to select that repeater — dims others across both charts, Seen Repeaters, Received Packets, and the 3D map — and open that packet\'s row in Received Packets; click the same dot again (or elsewhere) to close it and deselect. A notice appears top-right with options to filter or deselect. Hover or tap a point to see its exact ID, SNR/RSSI, time (to the millisecond) and packet type in a small box — and, for a clustered point, how many receptions it represents; click the box to dismiss it. Circles (●) = incoming SNR; stars (★) = outgoing SNR reported by the remote node via Discover. Zoom the time axis with the mouse wheel, by dragging across a region, or by pinching with two fingers; once zoomed, pan with a one-finger drag or a horizontal (or Shift+) wheel — and while measuring, a window left at the right edge keeps following new packets. Double-click or Reset zoom to return to the full view.',
             'chart-interact':
@@ -1330,7 +1375,7 @@ class MeshCoreApp {
             'rate':
                 'Packets received in the last 60 seconds (rolling). Resets to 0 when the network goes quiet.',
             'rep-filter':
-                'Comma-separated list of repeater IDs to keep visible. Matching is prefix-based and works either way — "3E" matches "3E2F1234" and vice versa. Affects Seen Repeaters, charts, Received Packets, and the 3D map. A notice appears top-right while a filter is active.',
+                'Comma-separated list of repeater IDs to keep visible. Matching is prefix-based and works either way — "3E" matches "3E2F1234" and vice versa. A combined label such as "1234/1289" keeps the packets that may be from either of the two. Affects Seen Repeaters, charts, Received Packets, and the 3D map. A bar at the top of the window reminds you of an active filter.',
             'messages':
                 'Click any RSSI or SNR cell to expand full packet detail and raw hex, including reception time with millisecond precision. Click the hex string in an expanded row to copy it to the clipboard. Click a repeater column header to select that repeater — syncs with Seen Repeaters, charts, and 3D map. Repeater columns are ordered by: packets received in the last 5 min (desc), then how many of the newest packets on the first page came via that repeater, then last RSSI, last SNR, total RX count, then alphabetically.',
             'tools':
@@ -1338,9 +1383,9 @@ class MeshCoreApp {
             'cli':
                 'Shown while a repeater is connected over USB, or a companion radio with firmware v1.18.0 or newer (protocol v14). Type a CLI command (e.g. "ver", "get tx", "set tx 20", "get radio.rxgain"; on a repeater also "neighbors", "clock") and press Enter or Send; the reply appears above. ↑/↓ recall earlier commands. While a command is running, the app pauses its own background polling so the reply isn\'t mixed with it. Commands that would stop the capture or restart/erase the device ask for confirmation first; "reboot" (or the Restart button) reconnects by itself afterwards (over Bluetooth in a browser it asks you to connect again). Settings changed with "set" are saved on the device; some (radio parameters) take effect only after a restart.',
             'msg-filter':
-                'Keeps only the packets that match what you type — a case-insensitive substring search across several fields at once: the packet type (full or abbreviated, e.g. "advert", "GT", "traceroute"), a repeater\'s short ID or its synced contact name, the decoded message text and sender (when available — most traffic is encrypted, so this is often empty), and the raw packet hex. The count next to the box shows matching / total. Clear with the ✕.',
+                'Keeps only the packets that match what you type — a case-insensitive substring search across several fields at once: the packet type (full or abbreviated, e.g. "advert", "GT", "trace"), a repeater\'s short ID or its synced contact name, the decoded message text and sender (when available — most traffic is encrypted, so this is often empty), and the raw packet hex. The count next to the box shows matching / total. Clear with the ✕.',
             'msg-type':
-                'Type abbreviations — AD: Advert · GT: GroupText · TR: Traceroute · RS: Response · RQ: Request · AQ: AnonRequest · PN: Ping · TX: TextMessage · PT: Path · CT: Control · PV: Private · RD: Repeater DSC (discover response, includes uplink SNR). Full type is shown in the expanded row.',
+                'Type abbreviations — AD: Advert · GT: GroupText · TR: Trace · RS: Response · RQ: Request · AQ: AnonRequest · PN: Ping · TX: TextMessage · PT: Path · CT: Control · PV: Private · RD: Repeater DSC (discover response, includes uplink SNR). Full type is shown in the expanded row.',
             'signal3d':
                 'Interactive 3D map of received signal quality. Each dot is positioned at your GPS location at reception time; height reflects SNR (taller = higher SNR). Click a dot to select that repeater — shows an info panel and syncs the selection across Seen Repeaters, charts, and Received Packets. When the repeater\'s own position is known, the info panel offers an eye button (turn the camera toward it) and a pushpin (keep it on the map — tilted = shown only temporarily, upright = kept permanently). "Center on me" is a toggle — it recentres on your location and then follows you as you move (the camera tracks your GPS); press it again, or pan/rotate the map yourself, to stop following. "Show all repeaters" adds every known position. Use ⚙ (top right) to change map source, dot size, guide lines, your own location marker, and the connected device\'s own location (an upside-down blue cone, shown when the radio or repeater reports a position). Navigation: drag to pan · scroll/pinch to zoom · two-finger twist (or right-drag) to tilt/rotate. Zooming out past the map grows it to cover what you see (up to about 30 km around), so repeaters a few km away can be brought into view.',
             'device-location':
@@ -1382,27 +1427,30 @@ class MeshCoreApp {
             // #helpTip is position:absolute inside <body>, which may carry a
             // transform: scale() (text-size / desktop zoom — always ×1.3 on
             // desktop). That makes <body> the containing block, so convert the
-            // icon's viewport rect into body-local (un-scaled, scroll-included)
-            // coordinates, exactly like the chart infobox does. Using viewport
+            // icon's viewport rect into body-local (un-scaled) coordinates,
+            // exactly like the chart infobox does. Using viewport
             // px directly here put the tip in the wrong place under the scale.
+            // (In fullscreen it is in the map, which isn't scaled.)
+            const full = document.fullscreenElement, box = full ?? document.body, at = box.getBoundingClientRect();
+            const covered = full ? 0 : this._barHeight ?? 0;   // by the filter bar
             let scale = 1;
-            const tr = getComputedStyle(document.body).transform;
+            const tr = getComputedStyle(box).transform;
             const m = tr && tr !== 'none' ? tr.match(/matrix\(([^)]+)\)/) : null;
             if (m) scale = parseFloat(m[1].split(',')[0]) || 1;
-            const tipW = Math.min(260, document.body.clientWidth - 16);
+            const tipW = Math.min(260, box.clientWidth - 16);
             tipEl.style.maxWidth = `${tipW}px`;
             const r = icon.getBoundingClientRect();
             const tipH = tipEl.offsetHeight;
-            const cx  = (r.left + r.width / 2 + window.scrollX) / scale;
-            const top = (r.top  + window.scrollY) / scale;
-            const bot = (r.bottom + window.scrollY) / scale;
+            const cx  = (r.left + r.width / 2 - at.left) / scale;
+            const top = (r.top    - at.top) / scale;
+            const bot = (r.bottom - at.top) / scale;
             let left = cx - tipW / 2;
-            left = Math.max(8, Math.min(left, document.body.clientWidth - tipW - 8));
+            left = Math.max(8, Math.min(left, box.clientWidth - tipW - 8));
             tipEl.style.left = `${left}px`;
             // Float above the icon; flip below when there isn't room (the room
             // check is in rendered viewport px, hence tipH * scale).
-            if (r.top < tipH * scale + 12) {
-                tipEl.style.top = `${bot + 8}px`;
+            if (r.top - covered < tipH * scale + 12) {
+                tipEl.style.top = `${full ? Math.max(8, Math.min(bot + 8, box.clientHeight - tipH - 8)) : Math.max(bot, (covered - at.top) / scale) + 8}px`;
                 tipEl.style.transform = 'none';
             } else {
                 tipEl.style.top = `${top - 8}px`;
@@ -1416,6 +1464,10 @@ class MeshCoreApp {
             _tipTarget?.classList.remove('active');
             _tipTarget = null;
         };
+        document.addEventListener('fullscreenchange', () => {
+            hideTip();
+            if (tipEl) (document.fullscreenElement ?? document.body).append(tipEl);
+        });
 
         document.addEventListener('click', e => {
             const icon = e.target.closest('.help-icon');
@@ -1478,6 +1530,11 @@ class MeshCoreApp {
         // topmost open overlay instead of leaving the app; return true when we
         // handled it so the native side knows not to background the app.
         window.__mcHandleBack = () => {
+            for (const id of ['saveAlarm', 'disconnectAlarm']) {   // (the first is on top)
+                if (document.getElementById(id).classList.contains('hidden')) continue;
+                document.getElementById(id + 'Close').click();
+                return true;
+            }
             const wifiModal = document.getElementById('wifiModal');
             if (wifiModal && !wifiModal.classList.contains('hidden')) { this._closeWifiModal(); return true; }
             if (tipEl && tipEl.style.display === 'block') { hideTip(); return true; }
@@ -2559,7 +2616,7 @@ class MeshCoreApp {
         // CLI reply text — strip the "  -> " prefix the repeater puts on line 1.
         const body = line.replace(/^->\s*/, '');
         // A "  -> ..." prefixed line is a CLI reply → this really is a repeater.
-        if (body !== line) { this._sawRepeaterReply = true; this._cliHeard?.(true); }
+        if (body !== line) { this._sawRepeaterReply = true; this._cliReply = body; this._cliHeard?.(true); }
 
         // The answer to "powersaving" (ours, or typed in the console) follows
         // its echo: "on…" or "off", "Unknown command" on firmware before v1.12.
@@ -3075,6 +3132,8 @@ class MeshCoreApp {
         const el = document.getElementById('fwNote');
         if (!el) return;
         const missing = [];
+        if (this._fwVer != null && this._fwVer < 8)
+            missing.push('Discover nodes needs firmware v1.10.0 or newer (protocol v8)');
         if (this._fwVer != null && !this._companionCli())
             missing.push('the RX gain switches and the companion console need firmware v1.18.0 or newer (protocol v14)');
         // Only of interest while the packets' positions come from the radio.
@@ -3506,6 +3565,7 @@ class MeshCoreApp {
 
     async sendGetContacts() {
         if (!this._canSend()) return;
+        this._contactsCleared = false;
         this._contactsRetries = 0;
         this._contactsLastStallSize = -1;
         this._contactsFetchedKeys.clear();
@@ -3633,17 +3693,35 @@ class MeshCoreApp {
         return pubKeyFull;
     }
 
-    _colStats(col) {
+    // What is known of a repeater, with the count and the best values of the
+    // Display window. (Those of the column model go back an hour or further, and
+    // have packets in them that are deleted by now.)
+    _windowStats(col, d, agg = this._windowAgg()) {
+        const a = agg?.get(col);
+        return a ? { ...d, count: a.count, maxSnr: a.maxSnr, maxRssi: a.maxRssi } : d;
+    }
+    _windowAgg() { return this.charts.aggregateRepeaterStats(); }
+
+    _colStats(col, agg) {
         // Same source as the Seen Repeaters row: session stats maintained at
         // ingest and widened from disk by _restoreRepStatsFromBase. The old
         // live-chartPoints computation covered only the RAM window, so for a
         // disk-only repeater (selected via an older chart dot, or after the RAM
         // window aged out) it returned null and "Show more" showed nothing —
         // and its counts contradicted the table row next to it.
-        const a = this.columns.stats(col);
-        if (!a) return null;
+        const known = this.columns.stats(col);
+        if (!known) return null;
+        const a = this._windowStats(col, known, agg);
         return { count: a.count, lastRssi: a.lastRssi ?? null, lastSnr: a.lastSnr ?? null,
                  maxRssi: a.maxRssi ?? null, maxSnr: a.maxSnr ?? null };
+    }
+
+    // The only repeater shown that matches the filter (a merged one counts, too),
+    // null if there are others, or no filter.
+    _filteredCol() {
+        if (!this.selection.filterActive) return null;
+        const cols = (this._visibleCols ?? this.columns.list).filter(c => this.selection.matchesFilter(c));
+        return cols.length === 1 ? cols[0] : null;
     }
 
     // Toggle whether all GPS contacts of a repeater column are kept on the 3D
@@ -3664,15 +3742,18 @@ class MeshCoreApp {
         if (!this.signalMap) return;
         const markers = [];
         const seen = new Set();
-        // Auto-show currently selected repeater if it has GPS coords
-        if (this.selection.col && (!this.selection.filterActive || this.selection.matchesFilter(this.selection.col))) {
-            for (const c of this.contacts.gpsFor(this.selection.col)) {
+        // Auto-show the repeater that is selected, or the only one left by the
+        // filter, if it has GPS coords
+        const sel = this.selection.col;
+        const auto = this._filteredCol() ?? (sel && this.selection.matchesFilter(sel) ? sel : null);
+        if (auto) {
+            for (const c of this.contacts.gpsFor(auto)) {
                 if (seen.has(c.pubKeyFullHex)) continue;
                 seen.add(c.pubKeyFullHex);
                 const isPinned = this._mapPins.has(c.pubKeyFullHex);
                 markers.push({ lat: c.lat, lon: c.lon, name: c.name,
-                    id: this.displayId(this.selection.col), color: this.getRepeaterColor(this.selection.col),
-                    col: this.selection.col, pubKeyFullHex: c.pubKeyFullHex, isPinned });
+                    id: this.displayId(auto), color: this.getRepeaterColor(auto),
+                    col: auto, pubKeyFullHex: c.pubKeyFullHex, isPinned });
             }
         }
         // Permanently pinned contacts not already shown via auto-select
@@ -3694,6 +3775,20 @@ class MeshCoreApp {
         }
         this.signalMap.setStaticMarkers(markers);
         this._updateShowAllBtn();
+    }
+
+    // The name, position or ID of a repeater may have changed, or it is another one
+    // that a filter stands for now: its marker on the map and the notice about the
+    // selected one must follow. (Changes come in bursts.)
+    _markersChanged() {
+        if (!this.selection?.col && !this.selection?.filterActive && !this._mapPins?.size) return;
+        this._filterMoved ||= this.selection.filterKey !== this._filterApplied;
+        this._markersTimer ??= setTimeout(() => {
+            this._markersTimer = null;
+            if (this._filterMoved) { this._applyRepFilter(true); return; }
+            this._updateMapPins();
+            this._updateCornerNotices();
+        }, 300);
     }
 
     _colHasMapMarker(col) {
@@ -3723,24 +3818,26 @@ class MeshCoreApp {
     // Send one DISCOVER_REQ, then wait 2 s to collect responses before re-enabling the button.
     async startDiscoverSequence(filterMask) {
         const btn = document.getElementById('discoverBtn');
-        if (!this._canSend()) {
-            if (btn) {
-                btn.textContent = '⚠ Not connected';
-                btn.classList.add('btn-error');
-                setTimeout(() => { btn.textContent = 'Discover nodes'; btn.classList.remove('btn-error'); }, 2500);
-            }
-            return;
-        }
+        const cannot = why => {
+            if (!btn) return;
+            btn.textContent = '⚠ ' + why;
+            btn.classList.add('btn-error');
+            setTimeout(() => { btn.textContent = 'Discover nodes'; btn.classList.remove('btn-error'); }, 4000);
+        };
+        if (!this._canSend()) return cannot('Not connected');
         // Repeater CLI: trigger an active neighbour discovery. Responses refresh
         // the repeater's neighbours table (ingested by a later phase).
         if (this.conn.mode === 'repeater') {
-            await this._cli('discover.neighbors');
+            await this._cli('discover.neighbors', () => { this._cliReply = null; });
+            // (Room servers don't have the command at all.)
+            if (/^unknown/i.test(this._cliReply)) return cannot('Only repeaters with firmware v1.14.0+');
             if (btn) { btn.textContent = 'Discovering…'; setTimeout(() => { btn.textContent = 'Discover nodes'; }, 2000); }
             // Read the table back once responses have had time to arrive (the
             // periodic poll would catch them too, just less promptly).
             setTimeout(() => this._cli('neighbors'), 1500);
             return;
         }
+        if (this._fwVer != null && this._fwVer < 8) return cannot('Needs firmware v1.10.0');
         if (this._discoverActive) return; // prevent double-click overlap
         this._discoverActive = true;
         // A Radio tools command is awaiting its OK/ERR: Discover's own reply
@@ -3970,7 +4067,8 @@ class MeshCoreApp {
         // APP_START. We only want the configured advertised position from it.
         if (pushCode === 0x05) { this._handleSelfInfo(payload); return; }
 
-        // Contact list responses (from CMD_GET_CONTACTS = 0x04)
+        // Contact list responses (from CMD_GET_CONTACTS = 0x04): CONTACTS_START,
+        // the contacts, END_OF_CONTACTS
         if (pushCode === 0x02) {
             this._contactsReceiving = true;
             this._armContactsWatchdog();   // stream started — reset the stall timer
@@ -3985,13 +4083,20 @@ class MeshCoreApp {
             return;
         }
         if (pushCode === 0x04 && this._contactsReceiving) {
+            // "Clear data" has taken those that had come before it: all of them
+            // again. (Not earlier, as the radio sends one list at a time.)
+            if (this._contactsCleared) {
+                this._contactsReceiving = false;
+                this.sendGetContacts().catch(() => {});
+                return;
+            }
+            // (Another program's list says nothing about ours.)
+            if (payload.length >= 5 && this._contactsFetchActive)
+                this.contacts.synced(this._selfPubKey, (payload[1] | (payload[2]<<8) | (payload[3]<<16) | (payload[4]<<24)) >>> 0);
             this._contactsReceiving = false;
             this._contactsRetries = 0;
             this._contactsFetchActive = false;
             this._setContactsLoading(false);
-            if (payload.length >= 5)
-                this.contacts.setLastmod(this._selfPubKey,
-                    (payload[1] | (payload[2]<<8) | (payload[3]<<16) | (payload[4]<<24)) >>> 0);
             this.contacts.schedulePersist();   // full list received → persist with the new sync marker
             this._contactsSynced = true;
             if (this.conn.mode === 'companion') this._onCompanionReady();
@@ -4023,32 +4128,40 @@ class MeshCoreApp {
             this._handleDiscoverResp(payload, at);
             return;
         }
-        // Only the three known LoRa RX push codes carry the SNR/RSSI/path
-        // layout we trust. Everything else is silently ignored.
-        let loraPacket;
-        if (pushCode === 0x88) {
-            loraPacket = payload.slice(3);
-        } else if (pushCode === 0x84 || pushCode === 0x8e) {
-            loraPacket = payload.slice(4);
-        } else if (pushCode === 0x80) {
-            this._handleAdvertPush(payload);
-            return;
-        } else if (pushCode === 0x89) {
-            this._handleTracePush(payload, at);
-            return;
-        } else {
-            return;
-        }
+        if (pushCode === 0x89) { this._handleTracePush(payload, at); return; }
+        // Every packet the radio hears comes as 0x88, whole. (0x80, 0x84 and the
+        // rest of 0x8e repeat something of one, without its header.)
+        if (pushCode !== 0x88) return;
+        const loraPacket = payload.slice(3);
         if (loraPacket.length === 0) return;
 
         const snr  = (payload[1] > 127 ? payload[1] - 256 : payload[1]) / 4;
-        const rssi = payload[2] > 127 ? payload[2] - 256 : payload[2];
+        const rssi = rssiOf(payload[2]);
 
         try {
             const rawHex = this._bufferToHex(loraPacket.buffer);
             const packet = MeshCoreDecoder.decode(rawHex);
-            if (packet.isValid) this._processPacket(packet, rawHex, snr, rssi, at);
+            if (!packet.isValid) return;
+            // A trace that has reached its end. Its path holds the SNR of every
+            // hop but the last one, which is the one to us. (One that can't be read
+            // doesn't tell whom we have heard.)
+            const trace = packet.payloadType === 9 ? packet.payload?.decoded : null;
+            if (packet.payloadType === 9 && !trace?.isValid) return;
+            const ids = trace?.pathHashes ?? [];
+            if (trace && packet.pathLength >= ids.length) {
+                this._traceTag = parseInt(trace.traceTag, 16);
+                this._ingestTrace(this._traceTag, ids, [...(trace.snrValues ?? []).slice(0, ids.length), snr], rssi, at, rawHex, packet);
+                return;
+            }
+            this._processPacket(packet, rawHex, snr, rssi, at);
         } catch (e) { console.error('Decode error:', e); }
+    }
+    _ingestTrace(tag, ids, snrs, rssi, at, rawHex = null, packet = null) {
+        const hash = 'TR:' + tag.toString(16).toUpperCase().padStart(8, '0');
+        // The last ID = the last repeater, the one this radio heard.
+        const repeater = ids.length ? ids[ids.length - 1] : 'direct';
+        const meta = { pathLen: ids.length, tag, snrs };
+        this._ingestPacket(hash, repeater, 'Trace', rawHex, snrs[snrs.length - 1], rssi, meta, packet, { ...this._myLocation(), timestamp: at });
     }
 
     // PACKET_SELF_INFO (0x05) layout: [0]=code, [1]=adv_type, [2-3]=tx powers,
@@ -4203,23 +4316,22 @@ class MeshCoreApp {
         this.signalMap?.setDeviceLocation(has ? lat : null, has ? lon : null);
     }
 
-    _handleAdvertPush(_payload) {
-        // 0x80: existing contact re-heard — redundant with the 0x88 Flood Advert that fires alongside it
-    }
 
     _handleDiscoverResp(payload, at) {
         // Outer 0x8E header: [code, snr*4, rssi, path_len]
         // Inner control_data: [0x9X (X=adv_type), snr_remote, tag(4 LE), pub_key (32 or 8)]
         const ourSnrByte = payload[1];
         const ourSnr  = (ourSnrByte > 127 ? ourSnrByte - 256 : ourSnrByte) / 4;
-        const ourRssiByte = payload[2];
-        const ourRssi = ourRssiByte > 127 ? ourRssiByte - 256 : ourRssiByte;
+        const ourRssi = rssiOf(payload[2]);
         const pathLen = payload[3];
         const ctlType = payload[4];
         const advType = ctlType & 0x0F;
         const remoteSnrByte = payload[5];
-        const remoteSnr = (remoteSnrByte > 127 ? remoteSnrByte - 256 : remoteSnrByte) / 4;
         const tag = (payload[6] | (payload[7] << 8) | (payload[8] << 16) | (payload[9] << 24)) >>> 0;
+        // How well the node has heard the question: ours. An answer to somebody
+        // else's says how it hears them, and only its reception here counts.
+        const tagKnown = !!this._discoverTags?.has(tag);
+        const remoteSnr = tagKnown ? (remoteSnrByte > 127 ? remoteSnrByte - 256 : remoteSnrByte) / 4 : undefined;
         const pubKeyLen = payload.length - 10;
         if (pubKeyLen !== 32 && pubKeyLen !== 8) return;
         const pubKey = payload.slice(10, 10 + pubKeyLen);
@@ -4233,7 +4345,6 @@ class MeshCoreApp {
             : null;
         const adHash = 'AD:' + pubKeyHex;
         const existing = this.model.recentGet(adHash);
-        const tagKnown = this._discoverTags?.has(tag);
         const nodeName = existing?.meta?.name ?? null;
         const meta = {
             name: nodeName,
@@ -4249,7 +4360,7 @@ class MeshCoreApp {
         // sent SNR is recorded only while collecting.
         const now = at;
         const here = this._myLocation();
-        if (this._collecting) {
+        if (this._collecting && tagKnown) {
             // Record uplink SNR in the Sent SNR History chart and 3D map. Persist the
             // capture position too, so the map can show outgoing SNR from disk
             // (clustered, surviving reload/export) the same way it shows incoming.
@@ -4263,7 +4374,7 @@ class MeshCoreApp {
             this._sentSnrHistory.push({ time: now, snr: remoteSnr, col: sentCol, label: nodeName ?? pubKeyHex, lat: sentLoc?.lat ?? null, lon: sentLoc?.lon ?? null });
             this.model.bufferSent({ time: now, snr: remoteSnr, rawId: pubKeyHex, label: nodeName ?? pubKeyHex, lat: sentLoc?.lat ?? null, lon: sentLoc?.lon ?? null });
             this._scheduleChartRender();
-            if (sentLoc && remoteSnr != null) {
+            if (sentLoc) {
                 this.signalMap.addSentSnrPacket({ lat: sentLoc.lat, lon: sentLoc.lon, snr: remoteSnr, col: sentCol, time: now, rawId: pubKeyHex });
             }
         }
@@ -4300,12 +4411,9 @@ class MeshCoreApp {
             ids.push(Array.from(payload.subarray(12 + i * hashSize, 12 + (i + 1) * hashSize),
                 b => b.toString(16).padStart(2, '0')).join('').toUpperCase());
         }
-        // Last path hash = the last repeater, the one this radio heard.
-        const repeaterCol = ids.length ? ids[ids.length - 1] : 'direct';
-        const lastSnr = snrs[snrs.length - 1];
-        const hash = 'TR:' + tag.toString(16).toUpperCase().padStart(8, '0');
-        const meta = { pathLen: hops, tag, snrs };
-        this._ingestPacket(hash, repeaterCol, 'Trace', null, lastSnr, null, meta, null, { ...this._myLocation(), timestamp: at });
+        // (As a rule its packet came right before, with more in it.)
+        if (this._traceTag !== tag) this._ingestTrace(tag, ids, snrs, null, at);
+        this._traceTag = null;
         this._traceWaiters?.get(tag)?.({ ids, snrs });
     }
 
@@ -4351,7 +4459,11 @@ class MeshCoreApp {
         }
     }
 
-    _ingestContactFromPacket(packet) {
+    // `receivedAt` is given for a packet from an imported file. If its advert is
+    // older than what is known, it only fills the gaps: by our clock (`knownAt`:
+    // when the advert came, or the file was written), or by the clock of the node
+    // for what the contact list of a radio says.
+    _ingestContactFromPacket(packet, receivedAt = null) {
         const p = packet?.payload?.decoded;
         if (packet?.payloadType !== 4 || !p?.isValid || !p?.publicKey) return;
         const pubKeyFullHex = String(p.publicKey).toLowerCase();
@@ -4359,15 +4471,18 @@ class MeshCoreApp {
         const advType = p.appData?.deviceRole ?? null;
         const lat = p.appData?.hasLocation ? (p.appData.location?.latitude ?? 0) : 0;
         const lon = p.appData?.hasLocation ? (p.appData.location?.longitude ?? 0) : 0;
-        const lastAdvert = p.timestamp ? Math.floor(new Date(p.timestamp).getTime() / 1000) : 0;
+        const lastAdvert = Number(p.timestamp) || 0;   // in seconds, by the clock of the node
         const existing = this.contacts.get(pubKeyFullHex);
+        const older = existing && receivedAt != null && (existing.knownAt ? receivedAt <= existing.knownAt : lastAdvert <= existing.lastAdvert);
+        const pick = (now, known) => (older ? known || now : now || known);
         this.contacts.put({
-            name: advName || existing?.name || null,
+            name: pick(advName, existing?.name) || null,
             type: advType ?? existing?.type ?? null,
-            lat: lat || existing?.lat || 0,
-            lon: lon || existing?.lon || 0,
-            lastAdvert: lastAdvert || existing?.lastAdvert || 0,
+            lat: pick(lat, existing?.lat) || 0,
+            lon: pick(lon, existing?.lon) || 0,
+            lastAdvert: pick(lastAdvert, existing?.lastAdvert) || 0,
             lastmod: existing?.lastmod || 0,
+            knownAt: older ? existing.knownAt : receivedAt ?? Date.now(),
             pubKeyFullHex,
         });
     }
@@ -4415,28 +4530,26 @@ class MeshCoreApp {
         // payload.decoded.pathHashes, so for traces that is the only correct
         // source of the last repeater (empty = a 0-hop/direct trace).
         if (packet.payloadType === 9) {
-            const hops = packet.payload?.decoded?.pathHashes;
-            return Array.isArray(hops) && hops.length > 0
-                ? (hops[hops.length - 1] || 'unknown')
-                : 'direct';
+            // They are the whole way the trace is to go; as many repeaters have
+            // sent it on so far as there are SNRs.
+            const hops = packet.payload?.decoded?.pathHashes ?? [];
+            const done = Math.min(packet.pathLength ?? hops.length, hops.length);
+            return done ? (hops[done - 1] || 'unknown') : 'direct';
         }
-        // Every other type: the header path accumulates forwarder hashes as the
-        // packet floods, so its last element is the last repeater. NOTE: Path
+        // Any other packet that isn't flooded carries the repeaters it still has
+        // to go through: each one takes itself off before it sends the packet on,
+        // so nothing in it tells whom we have heard. Useless for coverage — drop it.
+        const routeName = Utils.getRouteTypeName(packet.routeType) || '';
+        if (!/Flood/i.test(routeName)) return null;
+        // The header path accumulates forwarder hashes as the packet floods, so
+        // its last element is the last repeater, and an empty one proves that the
+        // packet was heard at first hop = direct RF. NOTE: Path
         // payloads (type 8) also expose payload.decoded.pathHashes, but it is
         // meaningless — the real PATH body is "dest/src hashes, MAC, encrypted
         // (path, extra)", and the decoder misreads that ciphertext as a
         // plaintext path (often erroring on a reserved hash-size bit pattern).
         // The header path is plaintext and stays valid regardless, so use it.
-        if (packet.path && packet.path.length > 0) {
-            return packet.path[packet.path.length - 1] || 'unknown';
-        }
-        // Empty path is only meaningful when the route accumulates hops.
-        // Flood-routed packets append the forwarder ID at every hop, so an
-        // empty path proves the packet was heard at first hop = direct RF.
-        // Other routing modes (unicast Direct, etc.) leave path empty by
-        // design and tell us nothing about coverage — drop them.
-        const routeName = Utils.getRouteTypeName(packet.routeType) || '';
-        return /Flood/i.test(routeName) ? 'direct' : null;
+        return packet.path?.length ? (packet.path[packet.path.length - 1] || 'unknown') : 'direct';
     }
 
     // --- Node ID prefix resolution ---
@@ -4459,12 +4572,17 @@ class MeshCoreApp {
     // (= ambiguous at the column's current label) into the collision key,
     // leaving the specifically-matched entries in place.
     _onColumnSplit(existingCol, collisionKey, existingPrec) {
+        // Ambiguous is only what fits all of them: 5E does, 5E12 can only be 5E1234, not 5E99.
+        const ambiguous = rawId => {
+            const prec = rawId ? this.idPrecision(rawId) : existingPrec;
+            return prec < existingPrec
+                && collisionKey.split('/').every(id => this.idSuffix(id, prec) === this.idSuffix(rawId, prec));
+        };
         // recent window: per (hash, repeater) entry
         for (const [, data] of this.model.recentEntries()) {
             const entry = data.repeaters.get(existingCol);
             if (!entry) continue;
-            const ePrec = entry.rawId ? this.idPrecision(entry.rawId) : existingPrec;
-            if (ePrec < existingPrec) {
+            if (ambiguous(entry.rawId)) {
                 data.repeaters.delete(existingCol);
                 // If the collision already has an entry for this hash, keep
                 // the newer one (Map.set overwrites — fine for our purposes).
@@ -4473,21 +4591,15 @@ class MeshCoreApp {
         }
 
         // The loaded table page (disk snapshot) — same rule.
-        this.table.splitColumn(existingCol, collisionKey, rawId =>
-            (rawId ? this.idPrecision(rawId) : existingPrec) < existingPrec);
+        this.table.splitColumn(existingCol, collisionKey, ambiguous);
 
         // chartPoints: per packet
         for (const p of this.chartPoints) {
-            if (p.col !== existingCol) continue;
-            const ePrec = p.rawId ? this.idPrecision(p.rawId) : existingPrec;
-            if (ePrec < existingPrec) p.col = collisionKey;
+            if (p.col === existingCol && ambiguous(p.rawId)) p.col = collisionKey;
         }
 
         // 3D map
-        this.signalMap?.splitPoints?.(existingCol, (rawId) => {
-            const ePrec = rawId ? this.idPrecision(rawId) : existingPrec;
-            return ePrec < existingPrec ? collisionKey : null;
-        });
+        this.signalMap?.splitPoints?.(existingCol, rawId => (ambiguous(rawId) ? collisionKey : null));
 
         // Open detail rows in the message table — flip those that should follow
         this.msgTableBody?.querySelectorAll('tr.detail-row').forEach(tr => {
@@ -4496,13 +4608,14 @@ class MeshCoreApp {
             tr.dataset.col = '';
         });
 
-        // Recompute aggregate stats for both columns. _recomputeRepeaterStats
-        // only sees the RAM-window chartPoints, so on a long session it collapses
-        // the split columns' totals (and can delete a column whose history is
-        // still on disk). Re-widen both from the disk chart base afterwards.
-        this.columns.recomputeFromPoints(existingCol, this.chartPoints);
-        this.columns.recomputeFromPoints(collisionKey, this.chartPoints);
+        // Recompute aggregate stats for both columns. That only sees the
+        // RAM-window chartPoints, so on a long session it collapses the split
+        // columns' totals. Re-widen both from the disk chart base afterwards.
+        const shown = this._shownCols();
+        for (const col of [existingCol, collisionKey]) this.columns.recomputeFromPoints(col, this.chartPoints, shown.has(col));
         this._restoreRepStatsFromBase();
+        this._markersChanged();
+        this._repaginateIfNarrowChanged(this.table.nextPage);
     }
 
 
@@ -4521,11 +4634,15 @@ class MeshCoreApp {
         for (const p of this.chartPoints) {
             if (p.col === oldKey) p.col = newKey;
         }
+        for (const p of this._sentSnrHistory) if (p.col === oldKey) p.col = newKey;
+        this.charts?.renameCol(oldKey, newKey);
         if (this.selection.col === oldKey) this.selection.select(newKey);
         this.msgTableBody?.querySelectorAll('tr.detail-row').forEach(tr => {
             if (tr.dataset.col === oldKey) tr.dataset.col = newKey;
         });
         this.signalMap?.renameCol?.(oldKey, newKey);
+        this._markersChanged();
+        this._repaginateIfNarrowChanged(this.table.nextPage);
     }
 
     displayId(id) {
@@ -4543,8 +4660,9 @@ class MeshCoreApp {
 
     _isAtPageBottom() {
         const margin = 80;
-        if (document.body.scrollHeight <= window.innerHeight + margin) return false;
-        return window.scrollY + window.innerHeight >= document.body.scrollHeight - margin;
+        const height = document.documentElement.scrollHeight;   // (not that of <body>, which is scaled)
+        if (height <= window.innerHeight + margin) return false;
+        return window.scrollY + window.innerHeight >= height - margin;
     }
 
     // Warn next to the "Packet position from" setting while packets are being
@@ -4729,12 +4847,35 @@ class MeshCoreApp {
     // Coalesce the per-packet table/stats render to ~7×/s. Rebuilding both
     // tables on every packet (a busy mesh is many per second) saturates the main
     // thread and makes the 3D map stutter while panning during capture.
+    // A table drawn anew swallows the click if a mouse button is being pressed on
+    // it, and forgets what has been marked in an opened packet to be copied. So
+    // drawing waits: for the click, and for half a minute after the marking.
+    _tablesHeld() {
+        const now = performance.now();
+        if (this._tablePressed != null && now - this._tablePressed < 1000) return true;
+        if (this._markedAt == null || now - this._markedAt > 30000) return false;
+        const marked = document.getSelection();
+        return !!marked && !marked.isCollapsed
+            && [marked.anchorNode, marked.focusNode].some(n => (n?.closest ? n : n?.parentElement)?.closest('tr.detail-row'));
+    }
+
+    // Draw both after something that the user hasn't done.
+    _redrawTables() {
+        if (this._tablesHeld()) { this._scheduleLiveRender(); return; }
+        this._renderRepTable();
+        this._renderMsgTable();
+    }
+
     _scheduleLiveRender(wasAtBottom = false) {
         if (this._skipDrawing()) return;
-        if (wasAtBottom) this._pendingScrollBottom = true;
+        if (wasAtBottom) this._bottomAt = window.scrollY;
         if (this._liveRenderTimer) return;
         const since = performance.now() - (this._lastLiveRender || 0);
-        this._liveRenderTimer = setTimeout(() => {
+        const draw = () => {
+            if (this._tablesHeld()) { this._liveRenderTimer = setTimeout(draw, 100); return; }
+            // (The user may have scrolled up from the end of the page meanwhile.)
+            const toBottom = this._bottomAt != null && (window.scrollY > this._bottomAt - 2 || this._isAtPageBottom());
+            this._bottomAt = null;
             this._liveRenderTimer = null;
             this._lastLiveRender = performance.now();
             this._sortColumns();
@@ -4756,11 +4897,9 @@ class MeshCoreApp {
                 this._flashPending.clear();
             }
             this._checkTableOverflow(false);
-            if (this._pendingScrollBottom) {
-                this._pendingScrollBottom = false;
-                requestAnimationFrame(() => window.scrollTo({ top: document.body.scrollHeight, behavior: 'instant' }));
-            }
-        }, Math.max(0, 150 - since));
+            if (toBottom) requestAnimationFrame(() => window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'instant' }));
+        };
+        this._liveRenderTimer = setTimeout(draw, Math.max(0, 150 - since));
     }
 
     // --- Column management ---
@@ -4796,7 +4935,7 @@ class MeshCoreApp {
         const payload = [
             [/GroupText|GROUP_TEXT/,     'GT'],
             [/TextMessage|TEXT_MESSAGE/, 'TX'],
-            [/Traceroute|TRACEROUTE/,    'TR'],
+            [/Trace|TRACE/,              'TR'],
             [/AnonRequest|ANON_REQUEST/, 'AQ'],
             [/Response|RESPONSE/,        'RS'],
             [/Request|REQUEST/,          'RQ'],
@@ -4945,9 +5084,9 @@ class MeshCoreApp {
     }
 
     // Rebuild the packet-table header (repeater columns + SNR/RSSI sub-row) only
-    // when the visible column set changes, keyed on _lastColKey.
+    // when the visible columns or their names change, keyed on _lastColKey.
     _renderMsgTableHeader(visibleCols) {
-        const colKey = visibleCols.join(',');
+        const colKey = visibleCols.map(c => c + '|' + (this.contacts.nameForCol(c) ?? '')).join(',');
         if (colKey === this._lastColKey) return;
         this._lastColKey = colKey;
         const repHeaders = visibleCols.map(r => {
@@ -5052,6 +5191,7 @@ class MeshCoreApp {
     // Close every open packet-detail row at once (no close animation — this is
     // used before opening a different one). Also clears the sig-active cell mark.
     _closeAllDetails() {
+        this._detailWanted = null;
         this.msgTableBody?.querySelectorAll('.sig-active').forEach(el => el.classList.remove('sig-active'));
         this.msgTableBody?.querySelectorAll('tr.detail-row').forEach(tr => tr.remove());
     }
@@ -5062,6 +5202,7 @@ class MeshCoreApp {
     // hash when it isn't on the current one. Called from the 2D-chart click.
     async _openPacketDetail(hash, col) {
         this._closeAllDetails();
+        const wanted = this._detailWanted = {};
         if (this.model.ready) {
             // pageOfHash flushes first (a just-received packet may still sit in
             // the write buffer) and ensures a fresh narrow index for the current
@@ -5072,6 +5213,7 @@ class MeshCoreApp {
         } else {
             this._renderMsgTable();
         }
+        if (this._detailWanted !== wanted) return;   // closed again while the page was being read
         // The reload re-applied selection dimming; open the packet's detail on top.
         // Deliberately NO scrollIntoView: the packet table sits below the 3D map,
         // so scrolling the row into view yanked the page away from the chart the
@@ -5169,8 +5311,7 @@ class MeshCoreApp {
             const uplinkPart = rs != null
                 ? ` &nbsp; Uplink SNR <span style="color:${this._signalColor(rs, 13, -10, 0)};font-weight:700">${this._fmtSnr(rs)} dB</span>`
                 : '';
-            const colContact = this.contacts.firstByPrefix(col);
-            const colName = colContact?.name ?? null;
+            const colName = this.contacts.nameForCol(col);
             header = `<div class="detail-sig">` +
                 `<span class="rl-dot" style="${this._repDotStyle(col)}"></span>` +
                 `<b>${this._escHtml(this.displayId(col))}</b>` +
@@ -5209,6 +5350,13 @@ class MeshCoreApp {
             const typeName = contact?.type != null ? (TYPE_NAMES[contact.type] ?? `Type ${contact.type}`) : null;
             const typeStr = typeName ? ` <span style="color:#888">(${this._escHtml(typeName)})</span>` : '';
             metaHtml = `<div class="detail-pubkey">${typeStr ? typeStr + ' &nbsp; ' : ''}Key: <code>${pk}</code></div>`;
+        }
+
+        // A neighbor is recorded when the repeater tells us (see _handleNeighborLine).
+        const ago = data.meta?.secsAgo ?? 0;
+        if (ago >= 60) {
+            const [n, unit] = ago < 5400 ? [ago / 60, 'min'] : ago < 172800 ? [ago / 3600, 'h'] : [ago / 86400, 'days'];
+            metaHtml += `<div class="detail-pubkey">Heard by the repeater ${Math.round(n)} ${unit} earlier.</div>`;
         }
 
         // Decrypted channel message (e.g. Public channel), when a matching key is known
@@ -5309,8 +5457,10 @@ class MeshCoreApp {
     }
 
     _renderCharts() {
+        // (By what is known of the repeater, not by the points drawn: zoomed in, or
+        // while its label is changing, there may be none for a moment.)
         if (this.selection.col
-            && !this._visibleChartPoints().some(p => p.col === this.selection.col)
+            && !((this.columns.stats(this.selection.col)?.lastSeen ?? -1) >= this.windows.displayCutoff())
             && !this._colHasMapMarker(this.selection.col)) {
             this._selectRepeater(null);
         }
@@ -5361,9 +5511,21 @@ class MeshCoreApp {
         return m;
     }
 
+    // A double-click resets the zoom. Its first click has picked a point: undo that.
+    _onChartDblClick() {
+        if (!this._chartZoom) return;
+        this._closeAllDetails();
+        this.hideChartTooltip(true);
+        if (this.selection.col !== (this._selBeforeClick ?? null)) this._selectRepeater(this._selBeforeClick);
+        this._clearChartZoom();
+    }
+
     _onChartClick(e, type) {
         // A drag-to-zoom gesture ends with a click event we must not treat as a tap.
+        const again = e.detail > 1;   // the second of a double-click
+        if (!again) this._selBeforeClick = this.selection.col;
         if (this._suppressChartClick) { this._suppressChartClick = false; return; }
+        if (again) return;
         const incomingPts = (type === 'snr' && !this._snrShowIncoming) ? [] : this._visibleChartPoints();
         const sentPts = type === 'snr' ? (this._snrShowOutgoing ? this._visibleSentSnrPts() : []) : [];
         const pts = type === 'snr' ? [...incomingPts, ...sentPts] : incomingPts;
@@ -5549,7 +5711,7 @@ class MeshCoreApp {
         if (!next) return;
         this._chartZoom = next;
         this._scheduleChartRender();
-        this._scheduleChartCacheRefresh();
+        if (this.charts.zoomLeft) this._scheduleChartCacheRefresh();
     }
 
     // React to a zoom change, debounced so a wheel/pinch gesture coalesces into
@@ -5721,7 +5883,7 @@ class MeshCoreApp {
         svg.addEventListener('touchcancel', endPan);
 
         // Double-click anywhere on the chart resets the zoom.
-        svg.addEventListener('dblclick', e => { e.preventDefault(); this._clearChartZoom(); });
+        svg.addEventListener('dblclick', e => { e.preventDefault(); this._onChartDblClick(); });
     }
 
     _xLabelStepMs(rangeMs, chartWidthPx) {
@@ -5730,7 +5892,7 @@ class MeshCoreApp {
         const targetStep = rangeMs / targetSteps;
         const D = 24 * 3600000;
         const steps = [
-            15000, 30000, 60000, 2*60000, 5*60000, 10*60000, 15*60000, 30*60000,
+            1000, 2000, 5000, 10000, 15000, 30000, 60000, 2*60000, 5*60000, 10*60000, 15*60000, 30*60000,
             3600000, 2*3600000, 3*3600000, 6*3600000, 12*3600000, D,
             2*D, 7*D, 14*D, 30*D,
         ];
@@ -6238,7 +6400,7 @@ class MeshCoreApp {
         // (matching the 3D map infobox layout).
         const valLine = isSent
             ? `Sent SNR ${this._fmtSnr(nearest.snr)} dB ↗`
-            : `SNR ${this._fmtSnr(nearest.snr)} &nbsp; RSSI ${nearest.rssi ?? '—'}`;
+            : `SNR ${this._fmtSnr(nearest.snr)} &nbsp; RSSI ${this._fmtSnr(nearest.rssi)}`;
         // Bump a token on every render so a pending async type lookup from a prior
         // hover can't inject into a different point's tooltip.
         const tipTok = this._tipTypeReq = (this._tipTypeReq || 0) + 1;
@@ -6266,19 +6428,19 @@ class MeshCoreApp {
         // can land a bit off), centred above it. The tooltip is position:absolute
         // inside <body>; since <body> may carry a transform: scale() (text-size /
         // desktop zoom), convert the point's viewport position into body-local
-        // (un-scaled, scroll-included) coordinates so it stays anchored and
-        // scrolls with the page.
+        // (un-scaled) coordinates so it stays anchored and scrolls with the page.
         this.tooltip.style.display = 'block';
         const nv = type === 'rssi' ? nearest.rssi : nearest.snr;
         // xOf/yOf are in layout px; the dot's viewport position is rect.left +
-        // xOf*scale. Convert that to body-local (un-scaled, scroll-included)
-        // coordinates for the position:absolute tooltip inside the scaled <body>.
-        const px = (rect.left + xOf(nearest.time) * scale + window.scrollX) / scale;
-        const py = (rect.top  + yOf(nv)           * scale + window.scrollY) / scale;
+        // xOf*scale. Convert that to body-local (un-scaled) coordinates for the
+        // position:absolute tooltip inside the scaled <body>.
+        const body = document.body.getBoundingClientRect();
+        const px = (rect.left + xOf(nearest.time) * scale - body.left) / scale;
+        const py = (rect.top  + yOf(nv)           * scale - body.top) / scale;
         const tw = this.tooltip.offsetWidth;
         const th = this.tooltip.offsetHeight;
         const margin = 8;
-        const viewTop = window.scrollY / scale;
+        const viewTop = ((this._barHeight ?? 0) - body.top) / scale;   // (below the filter bar)
         let left = px - tw / 2;
         let top  = py - th - 12;                 // above the point
         if (top < viewTop + margin) top = py + 16; // not enough room above → below it
@@ -6529,6 +6691,9 @@ class MeshCoreApp {
     // the screen off.
     _checkSaving() {
         this._stuckBeats = this.model.stuck ? (this._stuckBeats ?? 0) + 1 : 0;
+        // What has been read from disk since then lacks them: once more, now that they are saved.
+        if (this.model.stuck) this._viewsLack = true;
+        else if (this._viewsLack) this._refreshWideView(false, true);
         if (this._serviceKept && !this.model.stuck) this._stopCaptureServiceIfIdle();
         const stuck = this._stuckBeats > 2;
         if (stuck === !!this._notSaving) return;
@@ -6584,6 +6749,22 @@ class MeshCoreApp {
                 + '\n\nCheck that site data/storage is not blocked for this site.');
             return;
         }
+        this._loading = true;
+        this._updateClearBtn();
+        try { await this._loadStored(); }
+        finally {
+            this._loading = false;
+            this._updateClearBtn();
+        }
+        this._startupDone = true;
+        this._takeNativeImports();
+        // No periodic wide-view tick: charts, map and table page 0 are all kept
+        // current in RAM (bucket/cell upserts + the live row tail); writes flush
+        // themselves via the model's debounced flush. Disk is only read on view changes.
+    }
+
+    // The database is open: take over what it holds.
+    async _loadStored() {
         this.model.onQuotaExceeded = () => this._onStorageQuota();
         this.model.onBack = deleted => this._onStorageBack(deleted);
         if (this._uncleanEnd) this.model.startNewLog().then(ok => {
@@ -6657,11 +6838,6 @@ class MeshCoreApp {
         } finally {
             doneLoading();
         }
-        this._startupDone = true;
-        this._takeNativeImports();
-        // No periodic wide-view tick: charts, map and table page 0 are all kept
-        // current in RAM (bucket/cell upserts + the live row tail); writes flush
-        // themselves via the model's debounced flush. Disk is only read on view changes.
     }
 
     // Rebuild the in-RAM render window from disk by replaying the most recent
@@ -6717,15 +6893,20 @@ class MeshCoreApp {
         // An export that is reading the capture right now shall still get it all.
         if (this._quotaPruning || !this.model.ready || this.model.stuck) return;   // (or it hasn't helped)
         this._quotaPruning = true;
+        let cutoff;
         Promise.resolve(this._gathering).catch(() => {})
+            .then(() => this._pruning)   // (see cleanup)
             .then(() => this.model.obsSpan(-Infinity, Infinity))
             .then(span => {
                 if (!span || !(span.max > span.min)) return 0;
-                return this.model.pruneOlderThan(span.min + (span.max - span.min) / 4);
+                return this.model.pruneOlderThan(cutoff = span.min + (span.max - span.min) / 4);
             })
             .then(n => {
                 if (n) {
-                    this._afterDiskPrune(n);
+                    // Memory and the views have those as well.
+                    for (const [hash, d] of this.model.recentEntries()) if (d.lastSeen < cutoff) this.model.recentDelete(hash);
+                    this._dropOldPoints(cutoff, cutoff);
+                    this._refreshWideView(false, true).then(() => { this._rebuildAfterPrune(); this._scheduleLiveRender(); });
                     this._madeRoom = (this._madeRoom ?? 0) + n;
                     this._deletedNote = `The storage is full, so the oldest ${packets(this._madeRoom)} of this capture have been deleted to make room for new ones. `
                         + 'To keep the others, free some space on this device, or export the capture.';
@@ -6755,16 +6936,16 @@ class MeshCoreApp {
         // table and chart caches off disk — slow enough to want a spinner. Only
         // armed for the user-initiated Display change (showLoading).
         const doneLoading = showLoading ? this._beginLoadingModal() : () => {};
-        if (!keepView) this._lastMapView = null;   // new window → start from full extent
         const view = this._lastMapView;
         this.mapCache.dropLayers();     // window changed → recompute the base layer
         if (!keepView) this.charts.dropLayers();   // window changed → rebuild the bucket cache
         await this.model.flush();
+        this._viewsLack = this.model.stuck;   // (see _checkSaving)
         const boundary = Date.now();    // rewind the tail base only after caches land
         try {
             await Promise.all([
                 this.mapCache.refresh(view?.bbox, view?.mpp),   // spatial downsample for the 3D map
-                this._loadTablePage(keepView ? this.table.page : 0, true),   // paginate the packet table over disk
+                this._loadTablePage(keepView ? this.table.nextPage : 0, true),   // paginate the packet table over disk
                 this.charts.rebuildBase(),    // time-bucket cache for the 2D charts
                 this.charts.rebuildZoomLayer(),   // (if they are zoomed)
             ]);
@@ -6790,7 +6971,7 @@ class MeshCoreApp {
     // Restore Seen Repeaters entries from the disk chart layer. The live model
     // (column stats) exists only in RAM, bounded by the RAM window (~60 min):
     // when a repeater's points age out of it, cleanup's _rebuildAfterPrune
-    // dissolves the entry. But the Display window can be wider ("All"), where
+    // drops its numbers. But the Display window can be wider ("All"), where
     // those repeaters are still in range and live on disk — so re-seed them from
     // the (incrementally maintained, Display-window) chart cache. Runs both on a
     // fresh base build (Display change / startup) and after every prune. Live
@@ -6820,9 +7001,9 @@ class MeshCoreApp {
         for (const col of gone) this.columns.remove(col);
         if (changed || gone.length) {
             this._sortColumns();
-            this._renderRepTable();
-            if (gone.length) this._renderMsgTable();
+            this._redrawTables();
             this._updateStats();
+            this._markersChanged();
         }
     }
 
@@ -6837,10 +7018,11 @@ class MeshCoreApp {
 
 
     // Repaginate the table from page 0 when the narrowing (filter or selection)
-    // changed. Called from both the filter and the selection paths.
-    _repaginateIfNarrowChanged() {
+    // changed. Called from both the filter and the selection paths. (Also when a
+    // repeater in question has got another label: then the page stays.)
+    _repaginateIfNarrowChanged(page = 0) {
         if (!this.table.narrowKeyChanged()) return null;
-        if (this.model.ready) return this._loadTablePage(0, true);   // async — callers may await it
+        if (this.model.ready) return this._loadTablePage(page, true);   // async — callers may await it
         // Pre-ready there is no pager yet, but the live tail still skips
         // narrowed-out rows — re-render so widening brings them back into the DOM.
         this._renderMsgTable();
@@ -6851,11 +7033,11 @@ class MeshCoreApp {
     // app-side consequences: page-0 column re-sort and the DOM refresh.
     async _loadTablePage(page, reset = false) {
         if (!this.model.ready) return;
-        await this.table.loadPage(page, reset);
+        if (!await this.table.loadPage(page, reset)) return;   // (the call that has overtaken it draws)
         // Page 0 recomputed the first-page column counts (sort key #2) — re-order
         // the columns now so freshly loaded data ranks immediately.
         if (this.table.page === 0) this._sortColumns();
-        this._renderMsgTable();
+        if (this._tablesHeld()) this._scheduleLiveRender(); else this._renderMsgTable();
         this._refreshTablePager();
         this._updateStats();
     }
@@ -6900,20 +7082,28 @@ class MeshCoreApp {
         // history is truly deleted from disk too.
         // (Not before _initStore has looked whether that would be all of the
         // capture that the user has just chosen to load.)
-        if (isFinite(this.windows.retentionMs) && this.model.ready && this._ageChecked) {
-            this.model.pruneOlderThan(wallNow - this.windows.retentionMs)
-                .then(n => this._afterDiskPrune(n));
+        // One at a time: after a long capture it can take a while. It ends when
+        // Auto-remove is changed meanwhile, for an import of older packets too.
+        const age = this.windows.retentionMs;
+        if (isFinite(age) && this.model.ready && this._ageChecked && !this._pruning) {
+            this._pruning = this.model.pruneOlderThan(wallNow - age, () => this.windows.retentionMs === age)
+                .then(n => { if (n) this._recount(); }).finally(() => { this._pruning = null; });
         }
         // Safety net: if the wide/All chart cache went missing (a failed rebuild)
         // it would otherwise stay null until the next Display change, freezing the
         // charts. Re-establish it here too, in case no packet arrives to do so.
         if (this.model.ready && !this.charts.hasBase) this.charts.ensureBase();
+        // Likewise the map and the table, if something couldn't be read.
+        this.mapCache.retry();
+        if (this.table.failedPage != null) this._loadTablePage(this.table.failedPage, true).catch(() => {});
         const lifetime = this.windows.ramWindowMs(this.model.opened);
         this._ramSince = Math.max(this._ramSince, now - lifetime);
         // The Display window moves on. While the number of packets in it comes
-        // from the table (see _updateStats), count them again. (With "All" it is
-        // counted when some have been deleted, see _afterDiskPrune.)
-        if (this.windows.frozenAt == null && isFinite(this.windows.displayMs) && !this._ramHasDisplay()
+        // from the table (see _updateStats), count them again, and likewise if that
+        // number makes the pages or is given next to the packet filter. (With "All"
+        // it is counted when some have been deleted, see above.)
+        if (this.windows.frozenAt == null && isFinite(this.windows.displayMs)
+                && (!this._ramHasDisplay() || this.table.pageCount > 1 || this.table.filterTotal != null)
                 && this.model.ready && !document.hidden) this._recount();
         const toRemove = [];
         for (const [hash, data] of this.model.recentEntries()) {
@@ -6929,7 +7119,7 @@ class MeshCoreApp {
             }
             const prev = this.columns.list.join('|');
             this._sortColumns();
-            if (this.columns.list.join('|') !== prev) this._renderMsgTable();
+            if (this.columns.list.join('|') !== prev) this._scheduleLiveRender();
             return;
         }
 
@@ -6947,8 +7137,7 @@ class MeshCoreApp {
             if (isFinite(lifetime)) this._dropOldPoints(cutoff);
             this._rebuildAfterPrune();
             this._sortColumns();
-            this._renderMsgTable();
-            this._renderRepTable();
+            this._redrawTables();
             this._updateStats();
             this._updateEmptyState();
         }, 400);
@@ -6957,8 +7146,7 @@ class MeshCoreApp {
     // Forget the points older than `cutoff` — but outgoing ones, of which there
     // are few, not before they leave the Display window: unlike the others, the
     // charts and the map don't keep them (see charts.hasSent).
-    _dropOldPoints(cutoff) {
-        const sentCutoff = Math.min(cutoff, this.windows.displayCutoff());
+    _dropOldPoints(cutoff, sentCutoff = Math.min(cutoff, this.windows.displayCutoff())) {
         this.chartPoints = this.chartPoints.filter(p => p.time >= cutoff);
         this._sentSnrHistory = this._sentSnrHistory.filter(p => p.time >= sentCutoff);
         this.signalMap?.purgeOlderThan(cutoff, sentCutoff);
@@ -6970,28 +7158,40 @@ class MeshCoreApp {
         const before = this.table.hashCount;
         this.table.recount().then(offEnd => {
             if (offEnd) return this._loadTablePage(this.table.pageCount - 1);
-            if (this.table.hashCount < before) this._renderMsgTable();
+            if (this.table.hashCount < before) this._scheduleLiveRender();
             this._refreshTablePager();
             this._updateStats();
         }).catch(e => console.warn('Recount failed:', e));
     }
 
+    // The columns of the packets that the charts show. With a wide Display window
+    // memory has lost many of these packets by now.
+    _shownCols() {
+        return new Set([...this.charts.rawIds()].map(id => this._resolveColReadonly(id)));
+    }
+
     // After chartPoints have been pruned: dissolve stale collision columns,
-    // recompute repeater stats, and clean up empty columns.
+    // recompute repeater stats, and clean up empty columns. The evidence for a
+    // label are the packets in memory and those that the charts show. (Otherwise
+    // two repeaters of which only the short id they share has been heard in the
+    // last hour would become one.) While the charts are being read from disk, nobody
+    // knows what they will show: it is done after that.
     _rebuildAfterPrune() {
+        this._pruneDue = this.model.ready && !this.charts.hasBase;
+        if (this._pruneDue) return;
         // Step 1: Demote specific columns whose precise label has no remaining evidence.
         // Example: column "1234" promoted from "12"; if the "1234" packet expired but
         // "12" packets remain, the column label must revert to "12".
+        const longest = new Map();   // column → the longest id that its packets have come with
+        const note = (col, rawId) => {
+            if (rawId && this.idPrecision(rawId) > this.idPrecision(longest.get(col) ?? '')) longest.set(col, rawId);
+        };
+        for (const p of this.chartPoints) note(p.col, p.rawId);
+        for (const rawId of this.charts.rawIds()) note(this._resolveColReadonly(rawId), rawId);
         for (const col of [...this.columns.list]) {
             if (col.includes('/') || col === 'direct' || col === 'unknown') continue;
-            const colPrec = this.idPrecision(col);
-            let maxPrec = 0, bestRawId = null;
-            for (const p of this.chartPoints) {
-                if (p.col !== col || !p.rawId) continue;
-                const rp = this.idPrecision(p.rawId);
-                if (rp > maxPrec) { maxPrec = rp; bestRawId = p.rawId; }
-            }
-            if (bestRawId && maxPrec < colPrec) {
+            const bestRawId = longest.get(col);
+            if (bestRawId && this.idPrecision(bestRawId) < this.idPrecision(col)) {
                 const oldCol = col;
                 this.columns.rename(oldCol, bestRawId);
                 // Mirror the demotion into every collision key that had oldCol as a component
@@ -7006,7 +7206,7 @@ class MeshCoreApp {
         }
 
         // Step 2: Dissolve collision columns whose component set shrank
-        const activeSpecific = new Set();
+        const activeSpecific = new Set([...this._shownCols()].filter(c => !c.includes('/')));
         for (const p of this.chartPoints) {
             if (!p.col.includes('/')) activeSpecific.add(p.col);
         }
@@ -7045,17 +7245,23 @@ class MeshCoreApp {
         }
 
         // Step 3: Recompute stats for all remaining columns from the pruned chartPoints;
-        // _recomputeRepeaterStats also removes columns that now have count=0
+        // that also removes columns that now have count=0, unless the charts show them.
+        // (First those that no packet speaks for any more. Otherwise the packets with
+        // a short id would be taken for theirs.)
         for (const col of [...this.columns.list]) {
-            this.columns.recomputeFromPoints(col, this.chartPoints);
+            if (!col.includes('/') && !activeSpecific.has(col)) this.columns.recomputeFromPoints(col, this.chartPoints);
+        }
+        const shown = this._shownCols();
+        for (const col of [...this.columns.list]) {
+            this.columns.recomputeFromPoints(col, this.chartPoints, shown.has(col));
         }
 
         // Column keys changed (demotions/dissolves) — re-derive the chart render
         // array so its cached col fields match the new column model.
         this.charts.scheduleDerive();
 
-        // Step 3 above deleted every repeater whose points aged out of the RAM
-        // window — but with a Display window wider than that window (e.g. "All"),
+        // Step 3 above dropped the numbers of every repeater whose points aged out of
+        // the RAM window — but with a Display window wider than that window (e.g. "All"),
         // those repeaters are still in range and live on disk. Re-seed them from
         // the disk chart cache so Seen Repeaters / the stats count keep showing
         // the whole Display window, not just the recent RAM tail. (This was the
@@ -7067,7 +7273,8 @@ class MeshCoreApp {
         // live RAM tail ages out (long session with Auto-remove "Never" / a wide
         // Display window) the table would go empty even though the history is
         // still on disk — unlike the charts/map, which read disk-backed caches.
-        if (this.model.ready) this._loadTablePage(this.table.page);
+        if (this.model.ready) this._loadTablePage(this.table.nextPage);
+        this._markersChanged();
     }
 
     _clearAllData() {
@@ -7113,29 +7320,12 @@ class MeshCoreApp {
         // by coincidence (the next auto-reconnect, or a stall-watchdog retry of
         // an in-flight fetch, re-requesting with the now-zero marker), so the
         // reload looked random: sometimes instant, sometimes not at all.
+        // (If it is just sending them, when it has finished: see END_OF_CONTACTS.)
+        this._contactsCleared = this._contactsFetchActive;
         if (this.conn.mode === 'companion' && this._canSend() && !this._contactsFetchActive) {
             this.sendGetContacts().catch(() => {});
         }
     }
-
-    // A disk prune deleted `deletedHashes` hash records — keep the RAM-maintained
-    // pager count in sync (it is otherwise only incremented at ingest and
-    // recounted on page loads). If the current page fell off the end, the new
-    // last page is loaded, so the snapshot matches the pager. How many of them
-    // were in the Display window, only the disk can tell.
-    _afterDiskPrune(deletedHashes) {
-        if (!deletedHashes) return;
-        if (this.table.narrowed || this.table.textFiltered) {
-            // No way to tell how many of the deleted hashes were in the filter
-            // indexes — rebuild them (bounded: finite retention keeps the store
-            // small). Keep the user on their CURRENT page (clamped) instead of
-            // yanking them back to page 1 on every ~10 s prune tick.
-            this._loadTablePage(this.table.page, true);
-            return;
-        }
-        this._recount();
-    }
-
 
     _applyHideSelect(showLoading = false) {
         const hideSelect = document.getElementById('hideSelect');
@@ -7199,8 +7389,11 @@ class MeshCoreApp {
         const key = this.repeaterSortKey;
         const dir = this.repeaterSortDir;
         const cutoff = this.windows.displayCutoff();
+        const agg = this._windowAgg();
         const entries = Array.from(this.columns.statsEntries())
-            .filter(([id, d]) => this.selection.matchesFilter(id) && (!cutoff || d.lastSeen >= cutoff));
+            .filter(([id, d]) => this.selection.matchesFilter(id) && (!cutoff || d.lastSeen >= cutoff))
+            .map(([id, d]) => [id, this._windowStats(id, d, agg)]);
+        this._refreshNoticeStats(agg);
 
         const repTableScroll = this.repTableBody.closest('.rep-table-scroll');
         const repTableEmpty  = document.getElementById('repTableEmpty');
@@ -7297,11 +7490,24 @@ class MeshCoreApp {
         this._updateCornerNotices();
     }
 
+    _noticeStatsHtml(stats) {
+        const fSnr = v => v != null && isFinite(v) ? `${v >= 0 ? '+' : ''}${Number.isInteger(v) ? v : Number(v).toFixed(1)}` : '—';
+        return `<div>Packets: <b>${stats.count}</b></div>` +
+            `<div>RSSI: last <b>${stats.lastRssi ?? '—'}</b>, best <b>${stats.maxRssi ?? '—'}</b> dBm</div>` +
+            `<div>SNR: last <b>${fSnr(stats.lastSnr)}</b>, best <b>${fSnr(stats.maxSnr)}</b> dB</div>`;
+    }
+
+    // The numbers under "Show more" follow those in Seen Repeaters.
+    _refreshNoticeStats(agg) {
+        for (const el of document.querySelectorAll('.cn-stats')) {
+            const stats = this._colStats(el.dataset.col, agg);
+            if (stats) el.innerHTML = this._noticeStatsHtml(stats);
+        }
+    }
+
     _updateCornerNotices() {
         const hasFilter = this.selection.filterActive > 0;
         const hasSel    = !!this.selection.col;
-
-        const fSnr = v => v != null && isFinite(v) ? `${v >= 0 ? '+' : ''}${Number.isInteger(v) ? v : Number(v).toFixed(1)}` : '—';
 
         const buildExtra = (col, showMore, noticePrefix) => {
             // No single resolved repeater (e.g. a filter term matching several) ⇒
@@ -7330,11 +7536,7 @@ class MeshCoreApp {
             if (!showMoreHtml && !mapHtml) return '';
             let html = `<div class="cn-showmore-row">${showMoreHtml}${mapHtml}</div>`;
             if (showMore && stats) {
-                html += `<div class="cn-stats">` +
-                    `<div>Packets: <b>${stats.count}</b></div>` +
-                    `<div>RSSI: last <b>${stats.lastRssi ?? '—'}</b>, best <b>${stats.maxRssi ?? '—'}</b> dBm</div>` +
-                    `<div>SNR: last <b>${fSnr(stats.lastSnr)}</b>, best <b>${fSnr(stats.maxSnr)}</b> dB</div>` +
-                    `</div>`;
+                html += `<div class="cn-stats" data-col="${this._escHtml(col)}"></div>`;   // (see _refreshNoticeStats)
                 if (col && col !== 'direct') {
                     if (contactsWithName.length === 0) {
                         html += `<div class="cn-contact-note">Name not available <span class="help-icon" data-help="contact-unknown">?</span></div>`;
@@ -7346,7 +7548,12 @@ class MeshCoreApp {
             return html;
         };
 
-        const wireExtra = (noticePrefix, showMoreFlag) => {
+        // (A button written anew while it is being pressed gets no click: only when something has changed.)
+        const showExtra = (noticePrefix, col, showMore) => {
+            const extra = document.getElementById(`${noticePrefix}NoticeExtra`);
+            const html = buildExtra(col, showMore, noticePrefix);
+            if (!extra || this._noticeHtml[noticePrefix] === html) return;
+            extra.innerHTML = this._noticeHtml[noticePrefix] = html;
             const checkEl = document.getElementById(`${noticePrefix}ShowMore`);
             if (checkEl) {
                 checkEl.addEventListener('change', () => {
@@ -7378,11 +7585,9 @@ class MeshCoreApp {
             filterNotice.classList.toggle('hidden', !hasFilter);
             if (hasFilter) {
                 document.getElementById('filterNoticeRep').textContent = this.selection.filterTerms.join(', ');
-                const matchingCols = (this._visibleCols ?? this.columns.list).filter(c => this.selection.matchesFilter(c));
-                // Any single matched column counts (including a merged one) — its
-                // dot, name and "Show more" stats are meaningful; only a multi-
-                // match filter has no single repeater to detail.
-                const exactCol = matchingCols.length === 1 ? matchingCols[0] : null;
+                // With a single match its dot, name and "Show more" stats are
+                // meaningful; with several there is no single repeater to detail.
+                const exactCol = this._filteredCol();
                 const dot = document.getElementById('filterNoticeDot');
                 if (dot) {
                     if (exactCol) this._applyDotStyle(dot, exactCol);
@@ -7395,11 +7600,7 @@ class MeshCoreApp {
                     nameEl.textContent = cName ? ` ${cName}` : '';
                     nameEl.style.display = cName ? '' : 'none';
                 }
-                const extra = document.getElementById('filterNoticeExtra');
-                if (extra) {
-                    extra.innerHTML = buildExtra(exactCol, this._filterShowMore, 'filter');
-                    wireExtra('filter', this._filterShowMore);
-                }
+                showExtra('filter', exactCol, this._filterShowMore);
             }
         }
 
@@ -7417,13 +7618,10 @@ class MeshCoreApp {
                     nameEl.textContent = cName ? ` ${cName}` : '';
                     nameEl.style.display = cName ? '' : 'none';
                 }
-                const extra = document.getElementById('selNoticeExtra');
-                if (extra) {
-                    extra.innerHTML = buildExtra(this.selection.col, this._selShowMore, 'sel');
-                    wireExtra('sel', this._selShowMore);
-                }
+                showExtra('sel', this.selection.col, this._selShowMore);
             }
         }
+        this._refreshNoticeStats();
     }
 
     // Dims/hides non-selected repeater columns/rows. Called on every per-packet
@@ -7854,6 +8052,7 @@ class MeshCoreApp {
 
     _updateBleBatteryVoltage(milliVolts) {
         if (!this.batteryEl || !this.device) return;
+        if (!milliVolts) { this.batteryEl.classList.add('hidden'); return; }   // the board can't measure it
         // LiPo: 3000 mV = 0%, 4200 mV = 100%
         const pct = Math.round(Math.min(100, Math.max(0, (milliVolts - 3000) / 1200 * 100)));
         this.batteryEl.innerHTML = `<span class="hstat-label">Bat </span><span class="batt-icon">🔋</span>${pct}%`;
@@ -7987,7 +8186,13 @@ class MeshCoreApp {
         return this.selection.filterActive ? pts.filter(p => this.selection.matchesFilter(p.col)) : pts;
     }
 
-    _applyRepFilter() {
+    // `byItself`: the user hasn't changed it, but what it stands for has (see
+    // SelectionModel).
+    _applyRepFilter(byItself = false) {
+        this._filterApplied = this.selection.filterKey;
+        this._filterMoved = false;
+        // (A selected repeater that it doesn't take any more would leave the table empty.)
+        if (byItself && this.selection.col && !this.selection.matchesFilter(this.selection.col)) this._selectRepeater(null);
         // A repeater filter and a single-repeater selection are competing
         // narrowings, and selection silently wins in the narrowing while its
         // own notice is hidden under a filter — so a stale selection under a new
@@ -7996,16 +8201,15 @@ class MeshCoreApp {
         // setFilterTerms already cleared the selection if a filter was applied
         // over one (the precedence rule lives in SelectionModel) — here we just
         // propagate that clearing to the map view.
-        if (this.selection.filterActive && this.signalMap && this.selection.col === null) {
+        if (!byItself && this.selection.filterActive && this.signalMap && this.selection.col === null) {
             this.signalMap.selectColumn(null);
         }
         // Repaginate the packet table when the filter changed: pages are then
         // drawn from the narrowed hash index, so no pages of entirely hidden
         // rows. Async — the immediate render below narrows the current page's
         // rows in the meantime.
-        this._repaginateIfNarrowChanged();
-        this._renderRepTable();
-        this._renderMsgTable();
+        if (byItself) { this._loadTablePage(this.table.nextPage, true); this._redrawTables(); }
+        else { this._repaginateIfNarrowChanged(); this._renderRepTable(); this._renderMsgTable(); }
         // Filtering changes how many repeater columns are shown, so the table
         // width changes too — re-check overflow (allowing a return to full type
         // names) once the new layout has been laid out.
@@ -8071,6 +8275,19 @@ class MeshCoreApp {
         this._exportPreparing = on;
         const importBtn = document.getElementById('importCsvBtn');
         if (importBtn && !this._importing) importBtn.disabled = on;
+        this._updateClearBtn();
+    }
+
+    // No "Clear data" while a capture is being loaded, imported or exported: what
+    // is on its way would come back, and the file would lack the names.
+    _cantClear() { return !!(this._loading || this._importing || this._exportPreparing); }
+
+    _updateClearBtn() {
+        const btn = document.getElementById('clearDataBtn');
+        if (!btn) return;
+        btn.disabled = this._cantClear();
+        this._clearTitle ??= btn.title;
+        btn.title = btn.disabled ? 'Available when loading, importing or exporting has finished' : this._clearTitle;
     }
 
     // Everything captured, for an export: from disk or, while that can't be read,
@@ -8168,7 +8385,8 @@ class MeshCoreApp {
         const csv = buildCsv({
             contacts: [...contactsToExport.values()],
             observations,
-            sentRows: capture.sent,
+            sentRows: !this.selection.filterActive ? capture.sent
+                : capture.sent.filter(r => this.selection.matchesFilter(this._resolveColReadonly(r.col))),
         });
         const suggestedName = `meshcore-signal-tester-${new Date().toISOString().slice(0, 19).replace('T', '_').replace(/:/g, '-')}.csv`;
 
@@ -8258,22 +8476,37 @@ class MeshCoreApp {
     async _importCsvFiles(files) {
         files = Array.from(files || []).filter(Boolean);
         if (!files.length || this._cantImport()) return;
-        // An export is being built: let it finish first (Android's staged
-        // import can arrive at any moment; the Import button is disabled).
-        while (this._exportPreparing) await new Promise(r => setTimeout(r, 100));
-        this._importing = (this._importing || 0) + 1;     // counter: imports can overlap
+        // An export is being built, or another file imported: let it finish first
+        // (Android's staged import can arrive at any moment; the Import button is
+        // disabled). Two imports at once wouldn't know of each other's packets.
+        while (this._exportPreparing || this._importing) await new Promise(r => setTimeout(r, 100));
+        this._importing = true;
         this._updateExportBtn();
+        this._updateClearBtn();
+        const importBtn = document.getElementById('importCsvBtn');
+        if (importBtn) { importBtn.textContent = 'Importing…'; importBtn.disabled = true; }
+        const prevStatus = this.statusTextEl?.textContent;
+        if (this.statusTextEl) this.statusTextEl.textContent = files.length > 1 ? `Importing ${files.length} CSV files…` : 'Importing CSV…';
+        // Overlay the yellow "importing" tint without dropping the current
+        // connection-state class (which governs child visibility).
+        this.statusEl?.classList.add('importing');
+        await new Promise(r => setTimeout(r, 0)); // yield to let the browser repaint
         try { await this._importCsvFilesBody(files); }
         finally {
-            this._importing--;
+            this._importing = false;
+            if (importBtn) { importBtn.textContent = 'Import CSV'; importBtn.disabled = false; }
+            this.statusEl?.classList.remove('importing');
+            // (it may have changed meanwhile)
+            if (this.statusTextEl) this.statusTextEl.textContent = this._lastStatusText ?? prevStatus;
             this._updateExportBtn();
+            this._updateClearBtn();
         }
     }
 
     // While the browser has closed the database, an import couldn't tell what is
-    // saved already.
-    _cantImport() {
-        if (!this.model.opened || this.model.ready) return false;
+    // saved already. (`failed`: it has just tried in vain.)
+    _cantImport(failed = false) {
+        if (!failed && (!this.model.opened || this.model.ready)) return false;
         alert('Can\'t import now: saved packets can\'t be read at the moment, most likely because the storage of this device is full.');
         return true;
     }
@@ -8281,10 +8514,11 @@ class MeshCoreApp {
     async _importCsvFilesBody(files) {
 
         // Read + parse every file up front. Contacts embedded in any file are
-        // merged immediately (new keys only, keep existing) — done even for a
-        // malformed body, so contacts still import. Files that fail the header
-        // check are collected and reported once at the end.
+        // merged (new keys only, keep existing) — done even for a malformed
+        // body, so contacts still import. Files that fail the header check are
+        // collected and reported once at the end.
         const parsedFiles = [];
+        const contacts = [];
         const badFormat = [];
         const emptyFiles = [];
         let skippedRows = 0;
@@ -8299,62 +8533,39 @@ class MeshCoreApp {
             // a wrong size of 0 bytes is a real-world cause).
             if (parsed.error === 'empty') { emptyFiles.push(file.name || 'file'); continue; }
 
-            for (const c of parsed.contacts) {
-                if (!this.contacts.has(c.pubKeyFullHex)) {
-                    this.contacts.put({ name: c.name, type: null, lat: c.lat, lon: c.lon, lastAdvert: 0, lastmod: 0, pubKeyFullHex: c.pubKeyFullHex });
-                }
-            }
+            // (What was known when the file was written: newer than any advert in it.)
+            const knownAt = [...parsed.rows, ...parsed.sentRows].reduce((m, r) => Math.max(m, r.time), 0);
+            for (const c of parsed.contacts) contacts.push({ name: c.name, type: null, lat: c.lat, lon: c.lon, lastAdvert: 0, lastmod: 0, knownAt, pubKeyFullHex: c.pubKeyFullHex });
 
             if (!parsed.ok) { if (parsed.error === 'format') badFormat.push(file.name); continue; }
             parsedFiles.push({ rows: parsed.rows, sentRows: parsed.sentRows });
             skippedRows += parsed.skipped || 0;
         }
 
-        this._updateContactsCount();
-        this.contacts.schedulePersist();   // persist any contacts embedded in the CSVs
+        const addContacts = () => {
+            contacts.sort((a, b) => b.knownAt - a.knownAt);   // the newest file knows best
+            for (const c of contacts) if (!this.contacts.has(c.pubKeyFullHex)) this.contacts.put(c);
+            this._updateContactsCount();
+            this.contacts.schedulePersist();   // persist any contacts embedded in the CSVs
+        };
 
         if (emptyFiles.length)
             alert(`Nothing to import — the file${emptyFiles.length > 1 ? 's are' : ' is'} empty (0 bytes): ${emptyFiles.join(', ')}`);
         if (badFormat.length)
             alert(`Unrecognised CSV format — expected columns: time, hash, repeater.\nSkipped: ${badFormat.join(', ')}`);
         if (skippedRows)
-            alert(`${skippedRows} malformed row(s) were skipped (truncated, or with an invalid hash / repeater id).`);
+            alert(`${skippedRows} malformed row(s) were skipped (truncated, or with an invalid time / hash / repeater id).`);
 
         // Merge rows from all files into one batch.
         const rows = parsedFiles.flatMap(f => f.rows);
         const sentSnrRows = parsedFiles.flatMap(f => f.sentRows);
-        if (rows.length === 0 && sentSnrRows.length === 0) return;
-
-        const importBtn = document.getElementById('importCsvBtn');
-        const prevBtnText = importBtn?.textContent;
-        if (importBtn) { importBtn.textContent = 'Importing…'; importBtn.disabled = true; }
-        const prevStatus = this.statusTextEl?.textContent;
-        if (this.statusTextEl) this.statusTextEl.textContent = files.length > 1 ? `Importing ${files.length} CSV files…` : 'Importing CSV…';
-        // Overlay the yellow "importing" tint without dropping the current
-        // connection-state class (which governs child visibility).
-        this.statusEl?.classList.add('importing');
-
-        await new Promise(r => setTimeout(r, 0)); // yield to let the browser repaint
-
-        // try/finally: any throw mid-import used to leave the button disabled as
-        // "Importing…" and the status tinted until a reload.
-        try {
-            await this._applyCsvImport(rows, sentSnrRows);
-        } finally {
-            if (importBtn) { importBtn.textContent = prevBtnText; importBtn.disabled = false; }
-            this.statusEl?.classList.remove('importing');
-            // (it may have changed meanwhile)
-            if (this.statusTextEl) this.statusTextEl.textContent = this._lastStatusText ?? prevStatus;
-        }
+        if (rows.length === 0 && sentSnrRows.length === 0) { addContacts(); return; }
+        await this._applyCsvImport(rows, sentSnrRows, addContacts);
     }
 
-    // The import proper, after parsing and the UI "importing" state is set up.
-    // Returning early (e.g. the user declines the merge prompt) is fine — the
-    // caller restores the UI.
-    async _applyCsvImport(rows, sentSnrRows) {
-        // Show the whole import, not a zoom left over from earlier data.
-        this._clearChartZoom();
-        this._chartFullWindow = null;
+    // The import proper, after parsing. Returning early (e.g. the user declines
+    // the merge prompt) is fine — _importCsvFiles restores the UI.
+    async _applyCsvImport(rows, sentSnrRows, addContacts) {
         // Count what's actually stored, not just the small RAM window. The recent window
         // only holds the recent in-memory window (often a few dozen hashes), while
         // the disk may hold many thousands — so reporting its size here showed
@@ -8370,6 +8581,10 @@ class MeshCoreApp {
                 return;
             }
         }
+        addContacts();
+        // Show the whole import, not a zoom left over from earlier data.
+        this._clearChartZoom();
+        this._chartFullWindow = null;
 
         // Ascending time order so firstSeen and prefix resolution are correct
         rows.sort((a, b) => a.time - b.time);
@@ -8390,17 +8605,32 @@ class MeshCoreApp {
         // raw repeater id and the timestamp — the same identity a row exports as).
         const existingKeys = new Set();
         const existingSent = new Set();
-        if (this.model.ready) {
-            await this.model.flush();   // dedupe must also see still-buffered packets
-            for (const h of new Set(rows.map(r => r.hash))) {
-                for (const o of await this.model.obsForHash(h)) existingKeys.add(h + '|' + o.rawId + '|' + o.time);
+        const inFile = new Set(rows.map(r => receptionKey(r.hash, r.repeater, r.time))), hashes = new Set(rows.map(r => r.hash));
+        const known = o => { const key = receptionKey(o.hash, o.rawId, o.time); if (inFile.has(key)) existingKeys.add(key); };
+        try {
+            if (this.model.ready) {
+                await this.model.flush();   // dedupe must also see still-buffered packets
+                // One by one if they are few in a large capture. Otherwise it is faster
+                // to read all of it from the time of the file (which the key has in it).
+                if (hashes.size * 8 < existingCount) {
+                    for (const hash of hashes) for (const h of savedHashes(hash)) (await this.model.obsForHash(h)).forEach(known);
+                } else if (rows.length) await this.model.eachObs(rows[0].time, rows[rows.length - 1].time, known);
+                if (sentSnrRows.length) await this.model.eachSent(-Infinity, Infinity, r => existingSent.add(r.time + '|' + r.rawId));
             }
-            if (sentSnrRows.length) await this.model.eachSent(-Infinity, Infinity, r => existingSent.add(r.time + '|' + r.rawId));
+        } catch (e) {
+            console.warn('Import: the saved packets couldn\'t be read:', e);
+            this._cantImport(true);
+            return;
         }
+        // What only memory has: saving isn't possible, or not at the moment.
+        const unwritten = await this.model.unwritten();
+        [...this.chartPoints, ...unwritten.obs].forEach(known);
+        for (const r of unwritten.sent) existingSent.add(r.time + '|' + r.rawId);
+        if (!this.model.opened) for (const r of this._sentSnrHistory) existingSent.add(r.time + '|' + r.col);
         if (this._cantImport()) return;   // (closed meanwhile)
 
         for (const row of rows) {
-            const dedupeKey = row.hash + '|' + row.repeater + '|' + row.time;
+            const dedupeKey = receptionKey(row.hash, row.repeater, row.time);
             if (existingKeys.has(dedupeKey)) continue;   // already captured/imported
             existingKeys.add(dedupeKey);
             let packet = null;
@@ -8434,12 +8664,19 @@ class MeshCoreApp {
                     }
                 } catch (e) { console.warn('Hex decode failed for row:', row.rawHex?.slice(0, 20), e.message); }
             }
+            // (see _handleDiscoverResp: the key has 32 or 8 bytes)
+            if (isDiscoverRow && /^8e(?:[0-9a-f]{82}|[0-9a-f]{34})$/i.test(row.rawHex)) {
+                const key = row.rawHex.slice(20).toLowerCase();
+                meta.advType = parseInt(row.rawHex.slice(8, 10), 16) & 0x0F;
+                meta.pubKeyHex = key.slice(0, 6).toUpperCase();
+                meta.pubKeyFull = key.length === 64 ? key : null;
+            }
             if (!meta.text   && row.csvText)   meta.text   = row.csvText;
             if (!meta.sender && row.csvSender)  meta.sender = row.csvSender;
             if (row.hopSnr && !meta.snrs) { meta.snrs = row.hopSnr; meta.pathLen = row.hopSnr.length - 1; }
-            if (packet) this._ingestContactFromPacket(packet);
+            if (packet) this._ingestContactFromPacket(packet, row.time);
 
-            const type = packet
+            const type = packet && !row.hash.startsWith('TR:')   // (see _ingestTrace)
                 ? ([Utils.getRouteTypeName(packet.routeType), Utils.getPayloadTypeName(packet.payloadType)].filter(Boolean).join(' ') || row.type)
                 : row.type;
 

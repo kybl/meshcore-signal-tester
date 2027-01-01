@@ -2,14 +2,19 @@ package cz.kyblsoft.meshcore.signaltester
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanRecord
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
+import android.content.ActivityNotFoundException
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.location.LocationManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -39,9 +44,11 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.location.LocationManagerCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
 import androidx.webkit.WebViewAssetLoader
 import androidx.webkit.WebViewClientCompat
 import org.json.JSONArray
@@ -104,14 +111,16 @@ class MainActivity : AppCompatActivity() {
         // A staged import is handed to the page as one string; beyond this the
         // copies risk running the app out of memory.
         private const val MAX_STAGED_IMPORT_BYTES = 40L * 1000 * 1000
+        // From here on a picked file rather goes another way (see handOverPickedFiles).
+        private const val BIG_IMPORT_BYTES = 10L * 1000 * 1000
     }
 
     // ---- scanning state (one picker at a time) ----
     private var scanCallback: ScanCallback? = null
-    // The 20 s "stop scanning to save battery" timer. Held so it can be
-    // cancelled when the picker resolves/cancels early — otherwise it would
-    // later stop a subsequent scan.
-    private var scanTimeoutRunnable: Runnable? = null
+    // Says after a while that nothing has been found yet.
+    private var scanHintRunnable: Runnable? = null
+    // Bluetooth turned off and on (see startScanDialog).
+    private var scanReceiver: BroadcastReceiver? = null
     private var pickerDialog: AlertDialog? = null
     private var pickerResolved = false
     private val foundAddrs = ArrayList<String>()
@@ -183,11 +192,22 @@ class MainActivity : AppCompatActivity() {
     // was fine) and imported nothing. A stream read goes to the real end of
     // the file. The <input>'s callback is still settled (with no files), so
     // the WebView isn't left waiting.
+    //
+    // Only with a big file, whose text would fill the app's memory several times
+    // over on this way, they go to the <input>, if the sizes reported are true.
     private fun handOverPickedFiles(uris: List<Uri>) {
         val cb = fileChooserCallback
         fileChooserCallback = null
-        cb?.onReceiveValue(null)
-        if (uris.isNotEmpty()) stageOrphanImport(uris)
+        Thread {   // (a provider may take its time to answer)
+            val sizes = uris.map { sizeOf(it) ?: 0L }
+            val toInput = cb != null && sizes.any { it > BIG_IMPORT_BYTES } && sizes == uris.map {
+                try { contentResolver.openFileDescriptor(it, "r")?.use { f -> f.statSize } } catch (e: Exception) { null }
+            }
+            runOnUiThread {
+                cb?.onReceiveValue(if (toInput) uris.toTypedArray() else null)
+                if (!toInput && uris.isNotEmpty()) stageOrphanImport(uris)
+            }
+        }.start()
     }
 
     // Read the picked files now (the URI grant is valid for this result) into
@@ -238,7 +258,7 @@ class MainActivity : AppCompatActivity() {
                 if (System.currentTimeMillis() - f.lastModified() > 15 * 60_000L) { f.delete(); continue }
                 if (f.length() > MAX_STAGED_IMPORT_BYTES) {
                     f.delete()
-                    runOnUiThread { Toast.makeText(this, "Import of $name failed: file too large — please import it again.", Toast.LENGTH_LONG).show() }
+                    runOnUiThread { Toast.makeText(this, "Import of $name failed: it has more than 40 MB. Please try again, or split it.", Toast.LENGTH_LONG).show() }
                     continue
                 }
                 val text = f.readText(Charsets.UTF_8)
@@ -272,6 +292,7 @@ class MainActivity : AppCompatActivity() {
         // Copy off the main thread — a large export would otherwise freeze the UI.
         Thread {
             var saved = false
+            var written = false   // (from here on what was in the file is gone)
             val msg = try {
                 if (!staged.exists()) throw IOException("the export data was lost — please export again")
                 val size = staged.length()
@@ -280,12 +301,14 @@ class MainActivity : AppCompatActivity() {
                 val out = (try { contentResolver.openOutputStream(uri, "wt") } catch (_: Exception) { null })
                     ?: contentResolver.openOutputStream(uri)
                     ?: throw IOException("cannot open the file for writing")
+                written = true
                 out.use { o -> staged.inputStream().use { it.copyTo(o) } }
                 saved = true
                 "File ${displayNameOf(uri) ?: suggested} saved (${formatBytesSI(size.toInt())})."
             } catch (e: Throwable) {
                 // Don't leave an empty / partial file behind looking like a save.
-                try { DocumentsContract.deleteDocument(contentResolver, uri) } catch (_: Throwable) {}
+                // (An older one that was to be overwritten stays.)
+                try { if (written || isEmpty(uri)) DocumentsContract.deleteDocument(contentResolver, uri) } catch (_: Throwable) {}
                 "Save failed: ${e.message}"
             } finally {
                 staged.delete()
@@ -324,8 +347,12 @@ class MainActivity : AppCompatActivity() {
     // The CSV has already been staged by stageCsvExport.
     fun launchCsvSavePicker(filename: String) {
         prefs().edit().putString(PREF_PENDING_CSV_NAME, filename).apply()
-        saveCsvLauncher.launch(filename)
+        try { saveCsvLauncher.launch(filename) } catch (_: ActivityNotFoundException) { noFilePicker() }
     }
+
+    // It is an app of the system's, which can be turned off.
+    private fun noFilePicker() =
+        Toast.makeText(this, "Please enable the system app \"Files\" first (in Settings > Apps).", Toast.LENGTH_LONG).show()
 
     // Best-effort human-readable name for a SAF document Uri (the user may have
     // renamed the file in the dialog), falling back to the last path segment.
@@ -334,6 +361,22 @@ class MainActivity : AppCompatActivity() {
             ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
             ?: uri.lastPathSegment
     } catch (e: Exception) { uri.lastPathSegment }
+
+    // In bytes, as its provider says (which may be wrong), null if it doesn't.
+    private fun sizeOf(uri: Uri): Long? = try {
+        contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.SIZE), null, null, null)
+            ?.use { c -> if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else null }
+    } catch (e: Exception) { null }
+
+    private fun isEmpty(uri: Uri): Boolean = try {
+        contentResolver.openInputStream(uri)?.use { it.read() } == -1
+    } catch (e: Exception) { false }
+
+    // A WebView from version 139 on keeps the field the user is typing in above
+    // the keyboard. An older one (138 is the last for Android 8 and 9) doesn't.
+    private val webViewKnowsKeyboard by lazy {
+        (WebView.getCurrentWebViewPackage()?.versionName?.substringBefore('.')?.toIntOrNull() ?: 0) >= 139
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -375,11 +418,18 @@ class MainActivity : AppCompatActivity() {
             val bars = insets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
             )
+            // The window is as high as the screen, so the keyboard would cover the
+            // end of the page, out of reach: let the page end above it.
+            val keyboard = if (webViewKnowsKeyboard) 0 else insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            (webView.layoutParams as FrameLayout.LayoutParams).let {
+                if (it.bottomMargin != keyboard) { it.bottomMargin = keyboard; webView.layoutParams = it }
+            }
+            val bottom = if (keyboard > 0) 0 else bars.bottom
             val d = resources.displayMetrics.density
             fun cssPx(px: Int) = kotlin.math.ceil(px / d).toInt()
             insetsJs = "document.documentElement.style.setProperty('--inset-top','${cssPx(bars.top)}px');" +
                 "document.documentElement.style.setProperty('--inset-right','${cssPx(bars.right)}px');" +
-                "document.documentElement.style.setProperty('--inset-bottom','${cssPx(bars.bottom)}px');" +
+                "document.documentElement.style.setProperty('--inset-bottom','${cssPx(bottom)}px');" +
                 "document.documentElement.style.setProperty('--inset-left','${cssPx(bars.left)}px');"
             pushInsetsToPage()
             insets
@@ -581,11 +631,19 @@ class MainActivity : AppCompatActivity() {
                 // Cancel any previous pending callback to avoid leaking it.
                 fileChooserCallback?.onReceiveValue(null)
                 fileChooserCallback = filePathCallback
-                val mimeTypes = arrayOf("text/csv", "text/comma-separated-values", "text/*")
-                if (fileChooserParams.mode == FileChooserParams.MODE_OPEN_MULTIPLE) {
-                    openMultipleFilesLauncher.launch(mimeTypes)
-                } else {
-                    openFileLauncher.launch(mimeTypes)
+                // A CSV that came by mail or from a cloud often goes by another type.
+                val mimeTypes = arrayOf("text/csv", "text/comma-separated-values", "text/*",
+                    "application/csv", "application/vnd.ms-excel", "application/octet-stream")
+                try {
+                    if (fileChooserParams.mode == FileChooserParams.MODE_OPEN_MULTIPLE) {
+                        openMultipleFilesLauncher.launch(mimeTypes)
+                    } else {
+                        openFileLauncher.launch(mimeTypes)
+                    }
+                } catch (_: ActivityNotFoundException) {
+                    noFilePicker()
+                    fileChooserCallback = null   // (the WebView answers it itself now)
+                    return false
                 }
                 return true
             }
@@ -636,6 +694,15 @@ class MainActivity : AppCompatActivity() {
         try { ble.dropConnection() } catch (_: Exception) {}
         try { serial.dropConnection() } catch (_: Exception) {}
         try { wifi.close() } catch (_: Exception) {}
+        // What the old page has asked the user for is of no use to the new one: a
+        // radio picked now wouldn't be connected. Only files are: without the
+        // callback of the old page's <input> they wait for the new page.
+        _onPermsResult = null
+        endSearch()
+        pickerResolved = true
+        pickerDialog?.dismiss()
+        pickerDialog = null
+        fileChooserCallback = null
         window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         // Drop any lingering HTML5-fullscreen overlay left over from the old page,
         // and undo its immersive mode — onHideCustomView never runs for a dead
@@ -671,7 +738,7 @@ class MainActivity : AppCompatActivity() {
     private val pageDeaths = mutableListOf<Long>()
 
     override fun onDestroy() {
-        stopScan()
+        endSearch()
         location.stop()
         MeshcoreService.stop(this)
         // Close the live radio connections and unregister the managers' receivers
@@ -873,50 +940,19 @@ class MainActivity : AppCompatActivity() {
             jsApi.resolve(reqId, false, errJson(BridgeError.NOT_FOUND,"Bluetooth is off"))
             return
         }
-        val scanner = adapter.bluetoothLeScanner
-        if (scanner == null) {
+        if (adapter.bluetoothLeScanner == null) {
             jsApi.resolve(reqId, false, errJson(BridgeError.NOT_FOUND,"BLE scanner unavailable"))
             return
         }
 
+        endSearch()
         pickerResolved = false
         foundAddrs.clear()
         foundNames.clear()
 
         val listAdapter = ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, ArrayList())
-
-        val callback = object : ScanCallback() {
-            override fun onScanResult(callbackType: Int, result: ScanResult) {
-                val name = result.scanRecord?.deviceName
-                    ?: try { result.device.name } catch (e: Exception) { null }
-                    ?: return
-                if (!filter.accepts(name, result.scanRecord)) return
-                val addr = result.device.address
-                if (foundAddrs.contains(addr)) return
-                foundAddrs.add(addr)
-                foundNames.add(name)
-                main.post {
-                    listAdapter.add("$name\n$addr")
-                    listAdapter.notifyDataSetChanged()
-                }
-            }
-        }
-        scanCallback = callback
-
-        scanner.startScan(
-            null,
-            ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(),
-            callback
-        )
-        // Stop scanning after 20 s to save battery; the dialog stays open. Held
-        // so an early resolve/cancel can cancel it (see stopScan).
-        scanTimeoutRunnable?.let { main.removeCallbacks(it) }
-        val timeout = Runnable { stopScan() }
-        scanTimeoutRunnable = timeout
-        main.postDelayed(timeout, 20_000)
-
-        pickerDialog = AlertDialog.Builder(this)
-            .setTitle("Select MeshCore device")
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Searching for MeshCore devices…")
             .setAdapter(listAdapter) { _, which ->
                 if (which in foundAddrs.indices) {
                     resolvePicker(reqId, foundAddrs[which], foundNames[which])
@@ -925,13 +961,89 @@ class MainActivity : AppCompatActivity() {
             .setNegativeButton("Cancel") { _, _ -> cancelPicker(reqId) }
             .setOnCancelListener { cancelPicker(reqId) }
             .create()
-        pickerDialog?.show()
+        pickerDialog = dialog
+
+        // An empty list has to say why it is empty.
+        fun tell(state: String) {
+            val location = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+            dialog.setTitle(when {
+                !adapter.isEnabled -> "Please turn on Bluetooth"
+                foundAddrs.isNotEmpty() -> "Select MeshCore device"
+                // Up to Android 11 nothing is found then.
+                Build.VERSION.SDK_INT < 31 && !LocationManagerCompat.isLocationEnabled(location) ->
+                    "Please turn on Location: without it, no device is found"
+                else -> state
+            })
+        }
+
+        // Goes on for as long as the list is open: a radio may be switched on
+        // only now. (With the screen off Android pauses it.)
+        fun search() {
+            stopScan()
+            tell("Searching for MeshCore devices…")
+            val callback = object : ScanCallback() {
+                override fun onScanResult(callbackType: Int, result: ScanResult) {
+                    val name = result.scanRecord?.deviceName
+                        ?: try { result.device.name } catch (e: Exception) { null }
+                        ?: return
+                    if (!filter.accepts(name, result.scanRecord)) return
+                    val addr = result.device.address
+                    if (foundAddrs.contains(addr)) return
+                    foundAddrs.add(addr)
+                    foundNames.add(name)
+                    main.post {
+                        listAdapter.add("$name\n$addr")
+                        listAdapter.notifyDataSetChanged()
+                        tell("")
+                    }
+                }
+
+                override fun onScanFailed(errorCode: Int) {
+                    main.post {
+                        if (scanCallback !== this) return@post
+                        stopScan()
+                        tell("The search failed. Turning Bluetooth off and on may help.")
+                    }
+                }
+            }
+            scanCallback = callback
+            try {
+                adapter.bluetoothLeScanner!!.startScan(
+                    null,
+                    ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(),
+                    callback
+                )
+            } catch (_: Exception) {   // (Bluetooth is being turned off)
+                callback.onScanFailed(0)
+                return
+            }
+            // Begun anew every 15 s: Android refuses a sixth search within 30 s
+            // without a word, and one that goes on for very long gets nothing more.
+            // (Not behind another app: up to Android 11 that one would find nothing.)
+            scanHintRunnable = object : Runnable {
+                override fun run() {
+                    if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) search()
+                    else main.postDelayed(this, 15_000)
+                    tell("No device found yet. Is it on, and not connected elsewhere?")
+                }
+            }.also { main.postDelayed(it, 15_000) }
+        }
+        search()
+
+        // Turning Bluetooth off ends the search for good: begin anew when it is on again.
+        scanReceiver = object : BroadcastReceiver() {
+            override fun onReceive(c: Context, intent: Intent) {
+                val on = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR) == BluetoothAdapter.STATE_ON
+                if (on) search() else { stopScan(); tell("Searching for MeshCore devices…") }
+            }
+        }.also { registerReceiver(it, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)) }
+        dialog.show()
     }
 
     private fun resolvePicker(reqId: String, address: String, name: String) {
         if (pickerResolved) return
         pickerResolved = true
-        stopScan()
+        endSearch()
         saveKnownDevice(address, name)
         val info = JSONObject().put("id", address).put("name", name)
         jsApi.resolve(reqId, true, info.toString())
@@ -942,18 +1054,23 @@ class MainActivity : AppCompatActivity() {
     private fun cancelPicker(reqId: String) {
         if (pickerResolved) return
         pickerResolved = true
-        stopScan()
+        endSearch()
         // Matches the web app's expectation: user cancellation = NotFoundError.
         jsApi.resolve(reqId, false, errJson(BridgeError.NOT_FOUND,"User cancelled device selection"))
         pickerDialog = null
     }
 
+    // The list is being closed (or has never been open: see onDestroy).
+    private fun endSearch() {
+        scanReceiver?.let { unregisterReceiver(it) }
+        scanReceiver = null
+        stopScan()
+    }
+
     @SuppressLint("MissingPermission")
     private fun stopScan() {
-        // Cancel the 20 s battery timer so it can't stop a later scan. Runs even
-        // when there's no active scan (resolvePicker/cancelPicker both call here).
-        scanTimeoutRunnable?.let { main.removeCallbacks(it) }
-        scanTimeoutRunnable = null
+        scanHintRunnable?.let { main.removeCallbacks(it) }
+        scanHintRunnable = null
         val cb = scanCallback ?: return
         scanCallback = null
         try {

@@ -49,7 +49,12 @@ device that falls silent counts as disconnected (unless it is a repeater with
 power saving on), with Auto-remove everything old leaves all the views and doesn't
 come back, a capture just loaded isn't deleted by it, a stopped capture stays as it
 is, outgoing points stay as long as the Display window says, and map tiles that
-couldn't be loaded are asked for again.
+couldn't be loaded are asked for again. Newer sections cover older, merged and
+foreign files and "Clear data"; the labels, numbers and clicks in the tables and
+charts; what a long capture costs (reading, drawing, deleting); the 3D map (tiles
+that are slow or don't come, what it shows and from where, its dots and markers);
+two repeaters whose IDs begin alike; what is shown after a full storage has got
+room again; and reading the page while packets come in.
 
 `ble-check.mjs` puts a fake companion radio behind Chromium's Web Bluetooth (the
 DevTools domain `BluetoothEmulation`) and watches what the app sends it: that

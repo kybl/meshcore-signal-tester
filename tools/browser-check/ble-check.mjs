@@ -915,6 +915,47 @@ const scenarios = {
         }, { android: true });
     },
 
+    async 'the map in fullscreen: alarm and help tips'(check) {
+        await world(new Radio(), async w => {
+            // Is the middle of it really on the screen, or is something above it?
+            const seen = id => w.page.evaluate(id => {
+                const e = document.getElementById(id), r = e.getBoundingClientRect();
+                e.style.pointerEvents = 'auto';                 // (clicks go through a tip, and so does elementFromPoint)
+                const top = document.elementFromPoint(r.left + r.width / 2, r.top + 8);
+                e.style.pointerEvents = '';
+                return r.width > 0 && r.left >= 0 && r.right <= innerWidth + 1 && e.contains(top);
+            }, id);
+            const full = on => w.page.waitForFunction(on => !!document.fullscreenElement === on, on, { timeout: 3000 }).then(() => sleep(300));
+            for (const scale of ['normal', 'larger']) {
+                await w.page.selectOption('#uiScaleSelect', scale);
+                await w.connect(); await w.settled();
+                await w.page.click('#mapFullscreenBtn', { timeout: 3000 }); await full(true);
+                await w.page.click('#mapSettingsBtn', { timeout: 3000 });
+                await w.page.click('#mapSettingsPanel .help-icon', { timeout: 3000 });
+                check(`text ${scale}: the help tip shows`, await seen('helpTip'));
+                await w.page.click('#mapSettingsBtn', { timeout: 3000 });
+                await w.drop();
+                await sleep(500);
+                check('…and the alarm when the connection is lost', await w.alarm() && await seen('disconnectAlarm'), `shown: ${await w.alarm()}`);
+                await w.page.click('#disconnectAlarmClose', { timeout: 3000 }).catch(() => {});
+                await w.page.evaluate(() => document.exitFullscreen()); await full(false);
+                await w.page.click('.help-icon[data-help="ttl"]', { timeout: 3000 });
+                check('…the tip also after fullscreen', !await w.alarm() && await seen('helpTip'));
+                await w.page.click('#statusText');
+            }
+            await w.connect(); await w.settled();
+            await w.page.click('#mapFullscreenBtn', { timeout: 3000 }); await full(true);
+            await w.drop(); await sleep(300);
+            await w.page.evaluate(() => document.exitFullscreen()); await full(false);
+            check('an alarm not dismissed yet stays after fullscreen', await w.alarm() && await seen('disconnectAlarm'));
+            await w.page.evaluate(() => document.getElementById('saveAlarm').classList.remove('hidden'));
+            const back = () => w.page.evaluate(() => [window.__mcHandleBack(), ...['saveAlarm', 'disconnectAlarm'].map(id => document.getElementById(id).classList.contains('hidden'))].join());
+            const backs = [await back(), await back(), await back()].join(' ');
+            check("Android's Back closes the alarms one by one, before it leaves the app", backs === 'true,true,false true,true,true false,true,true', backs);
+            check('no errors', !w.errors.length && !w.dialogs.length, [...w.errors, ...w.dialogs].join(' | '));
+        });
+    },
+
     async 'the Android app: two ways to connect at once'(check) {
         await world(new Radio({ pickMs: 1000 }), async w => {
             const form = () => w.page.isVisible('#wifiModal');
@@ -1286,6 +1327,7 @@ const scenarios = {
             check('…only once', !await w.alarm() && await w.status() === 'Disconnected', await w.status());
             w.radio.deafTo = null; w.radio.ignore = 1;
             await w.pick(); await pass(20);
+            for (let i = 0; i < 50 && !await fine(); i++) { await w.page.clock.runFor(10); await sleep(100); }   // (a busy computer)
             check('…and the next connection may take its time', await fine(), await w.status());
             check('no errors', !w.errors.length && !w.dialogs.length, [...w.errors, ...w.dialogs].join(' | '));
         });

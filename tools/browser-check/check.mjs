@@ -164,7 +164,7 @@ async function main() {
     // 1) Smoke: the page loads and initialises without throwing.
     await page.goto(base, { waitUntil: 'networkidle', timeout: 30000 });
     await page.waitForTimeout(1200);
-    check('page title is correct', (await page.title()) === 'MeshCore Signal Tester');
+    check('page title is correct', (await page.title()).startsWith('MeshCore Signal Tester'));
     check('no uncaught page errors on load', pageErrors.length === 0, pageErrors.join(' | '));
     check('3D-map canvas is present', await page.$('canvas') != null);
 

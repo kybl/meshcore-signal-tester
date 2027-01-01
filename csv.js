@@ -133,6 +133,18 @@ export function buildCsv({ contacts = [], observations = [], sentRows = [] } = {
     return lines.join('\r\n');
 }
 
+// An id has whole bytes: a spreadsheet makes 5 of "05".
+const wholeBytes = ids => ids?.split('/').map(id => (/^[0-9A-Fa-f]+$/.test(id) && id.length % 2 ? '0' + id : id)).join('/');
+// Older versions numbered the answers to "Discover nodes" from DSC:1 in every
+// session, so those of two files would end up in the same rows.
+const uniqueHash = (hash, time) => (/^DSC:\d+$/.test(hash) ? `DSC:${time.toString(36)}-${hash.slice(4)}` : hash);
+
+// The same for a reception in a file and the one saved already, which may be from
+// a version that didn't correct these two.
+export const receptionKey = (hash, rawId, time) => `${uniqueHash(hash, time)}|${wholeBytes(rawId)}|${time}`;
+// The hashes that a packet with this one (from a file) may have been saved under.
+export const savedHashes = hash => new Set([hash, hash.replace(/^DSC:\w+-(?=\d+$)/, 'DSC:')]);
+
 // Parse CSV export text into structured data. Returns:
 //   { ok, error, contacts, rows, sentRows }
 // where rows/sentRows carry the same field shape the importer expects. On a
@@ -146,32 +158,29 @@ export function parseCsv(text) {
     if (lines.length < 2) return { ok: false, error: 'empty', contacts: [], rows: [], sentRows: [] };
 
     // Embedded contact metadata precedes the real header as '# CONTACT,' lines.
-    const contacts = [];
-    let headerLineIdx = 0;
-    for (let i = 0; i < lines.length; i++) {
-        const line = lines[i].trim();
+    // (Where files have been put together, more of them follow further down.)
+    const contacts = [], records = [];
+    for (const record of lines) {
+        const line = record.trim();
         if (!line) continue;
-        if (line.startsWith('# CONTACT,')) {
-            const [pubKeyFullHex, name, latStr, lonStr] = parseCsvLine(line.slice('# CONTACT,'.length));
-            if (pubKeyFullHex && HEX_KEY_RE.test(pubKeyFullHex)) {
-                const lat = parseFloat(latStr) || 0, lon = parseFloat(lonStr) || 0;
-                const onGlobe = Math.abs(lat) <= 90 && Math.abs(lon) <= 180;
-                contacts.push({
-                    // The app keys contacts by lower-case hex (prefix lookups
-                    // lower-case the prefix) — normalise a hand-made file.
-                    pubKeyFullHex: pubKeyFullHex.toLowerCase(),
-                    name: name || null,
-                    lat: onGlobe ? lat : 0,
-                    lon: onGlobe ? lon : 0,
-                });
-            }
-            continue;
+        // Not trimmed: that would eat trailing spaces of the last (sender) field.
+        if (!line.startsWith('# CONTACT,')) { records.push(record); continue; }
+        const [pubKeyFullHex, name, latStr, lonStr] = parseCsvLine(line.slice('# CONTACT,'.length));
+        if (pubKeyFullHex && HEX_KEY_RE.test(pubKeyFullHex)) {
+            const lat = parseFloat(latStr) || 0, lon = parseFloat(lonStr) || 0;
+            const onGlobe = Math.abs(lat) <= 90 && Math.abs(lon) <= 180;
+            contacts.push({
+                // The app keys contacts by lower-case hex (prefix lookups
+                // lower-case the prefix) — normalise a hand-made file.
+                pubKeyFullHex: pubKeyFullHex.toLowerCase(),
+                name: name || null,
+                lat: onGlobe ? lat : 0,
+                lon: onGlobe ? lon : 0,
+            });
         }
-        headerLineIdx = i;
-        break;
     }
 
-    const header = parseCsvLine(lines[headerLineIdx]);
+    const header = parseCsvLine(records.shift() ?? '');
     const idx = name => header.indexOf(name);
     const iTime = idx('time'), iType = idx('type'), iHash = idx('hash');
     const iRep = idx('repeater'), iRssi = idx('rssi'), iSnr = idx('snr');
@@ -185,20 +194,20 @@ export function parseCsv(text) {
 
     const all = [];
     let skipped = 0;
-    for (let i = headerLineIdx + 1; i < lines.length; i++) {
-        // Not trimmed: that would eat trailing spaces of the last (sender)
-        // field. Only a blank line is skipped.
-        const line = lines[i];
-        if (!line.trim()) continue;
+    for (const line of records) {
         const c = parseCsvLine(line);
-        const time = new Date(c[iTime]).getTime();
-        if (isNaN(time)) continue;
+        // "5.1.2027 10:20" has the day first, the browser would take it for the month.
+        const time = new Date(c[iTime]?.replace(/^\s*(\d{1,2})\. ?(\d{1,2})\. ?(\d{4})(?!\d)/, '$3/$2/$1')).getTime();
+        if (isNaN(time)) {
+            if (c[iTime] !== 'time') skipped++;   // (or the header again: files put together)
+            continue;
+        }
         // A CSV is untrusted input (shared files): hash and repeater become DOM
         // ids, data-* attributes and column keys, so anything outside the shapes
         // the app itself produces is rejected here rather than escaped at every
         // render site. This also drops truncated rows (missing cells), which
         // used to throw deep inside column resolution and wedge the import.
-        const hash = c[iHash], repeater = c[iRep];
+        const hash = c[iHash], repeater = wholeBytes(c[iRep]);
         if (!hash || !HASH_RE.test(hash) || !repeater || !REPEATER_RE.test(repeater)) {
             skipped++;
             continue;
@@ -220,7 +229,7 @@ export function parseCsv(text) {
         all.push({
             time,
             type:      iType >= 0 ? (c[iType] ?? '') : '',
-            hash,
+            hash:      uniqueHash(hash, time),
             repeater,
             rssi:      num(iRssi, s => parseInt(s, 10)),
             snr:       num(iSnr, parseFloat),
